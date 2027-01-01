@@ -39,7 +39,7 @@ AWG_DIR        = "/etc/amnezia/amneziawg"   # اینباندهای AmneziaWG
 DB_PATH        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sepipanel.db")
 STATS_INTERVAL = 15                      # ثانیه
 PUBLIC_URL     = ""                      # مثلا https://panel.example.com ؛ خالی = خودکار
-PANEL_VERSION  = "1.3.1"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
+PANEL_VERSION  = "1.4.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
 DEFAULT_REPO   = "iwasSepi/sepipanel"
 # ==========================================================================
 
@@ -1166,6 +1166,150 @@ def _is_ip(h):
         return False
 
 
+# Optional per-inbound settings. Old records inherit omissions from XRAY_DEFAULT.
+SOCKET_FIELDS = {"tcpKeepAliveIdle": 32767, "tcpKeepAliveInterval": 32767,
+                 "tcpUserTimeout": 2147483647, "tcpMaxSeg": 65535}
+XHTTP_FIELDS = {"scMaxEachPostBytes": 67108864, "scMinPostsIntervalMs": 60000,
+                "scMaxBufferedPosts": 1024, "serverMaxHeaderBytes": 16777216}
+SNIFF_TYPES = ("http", "tls", "quic")
+XRAY_DEFAULT.update(dict.fromkeys((*SOCKET_FIELDS, *XHTTP_FIELDS, "heartbeatPeriod",
+                                   "tcpMptcp", "v6only", "metadata_only", "resume_tls"), 0))
+XRAY_DEFAULT.update({"sniff_" + k: 1 for k in SNIFF_TYPES})
+XRAY_DEFAULT.update(max_ver="", sniff_ips="", sniff_domains="", request_headers="", fallback_rules=[])
+
+
+def _fallback_port(dest):
+    m = re.fullmatch(r"(?:(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]{1,253}):)?([0-9]{1,5})", dest)
+    return bool(m and 1 <= int(m[2]) <= 65535 and (not m[1] or not m[1].startswith("[") or _is_ip(m[1])))
+
+
+def _fallback_rules(rules):
+    if not isinstance(rules, list) or len(rules) > 32:
+        raise Err("حداکثر ۳۲ قانون Fallback قابل ثبت است")
+    seen, out = set(), []
+    for r in rules:
+        if not isinstance(r, dict) or set(r) - {"name", "alpn", "path", "dest", "xver"}:
+            raise Err("قانون Fallback نامعتبر است")
+        name, alpn, path, dest, ver = (str(r.get(k, "")).strip() for k in ("name", "alpn", "path", "dest", "xver"))
+        name = name.lower()
+        if name and not re.fullmatch(r"[a-zA-Z0-9.-]{1,253}", name):
+            raise Err("SNI قانون Fallback معتبر نیست")
+        if alpn not in ("", "h2", "http/1.1") or ver not in ("", "0", "1", "2"):
+            raise Err("ALPN یا نسخهٔ PROXY معتبر نیست")
+        if path and not re.fullmatch(r"/[!-~]{0,255}", path):
+            raise Err("مسیر Fallback باید با / شروع شود و فاصله نداشته باشد")
+        key = (name, alpn, path)
+        if not any(key) or key in seen:
+            raise Err("برای هر قانون شرط متفاوت وارد کنید. مقصد بدون شرط را در فیلد پیش‌فرض بنویسید")
+        seen.add(key)
+        if not _fallback_port(dest):
+            raise Err("مقصد Fallback باید پورت یا آدرس همراه پورت باشد")
+        out.append(dict(name=name, alpn=alpn, path=path, dest=int(dest) if dest.isdigit() else dest, xver=int(ver or 0)))
+    return out
+
+
+def _parse_xray_options(o, g, strv, flag):
+    def integer(k, maximum):
+        v = strv(k) or "0"
+        if not re.fullmatch(r"[0-9]{1,10}", v) or int(v) > maximum:
+            raise Err(f"{k} باید عدد صحیح بین ۰ و {maximum} باشد")
+        o[k] = int(v)
+
+    for k, limit in SOCKET_FIELDS.items():
+        integer(k, limit)
+    if 0 < o["tcpMaxSeg"] < 536:
+        raise Err("TCP MSS باید صفر یا دست‌کم ۵۳۶ باشد")
+    o["tcpMptcp"], o["v6only"] = flag("tcpMptcp"), flag("v6only")
+    if o["v6only"] and ":" not in o["listen"]:
+        raise Err("برای IPv6 Only آدرس Listen باید IPv6 باشد")
+    if o["sniffing"]:
+        o["metadata_only"] = flag("metadata_only")
+        for k in SNIFF_TYPES:
+            o["sniff_" + k] = flag("sniff_" + k)
+        if not any(o["sniff_" + k] for k in SNIFF_TYPES) and not o["metadata_only"]:
+            raise Err("حداقل یک پروتکل تشخیص ترافیک انتخاب یا Sniffing را خاموش کنید")
+        ips, domains = _comma(strv("sniff_ips")), _comma(strv("sniff_domains"))
+        if len(ips) + len(domains) > 256:
+            raise Err("حداکثر ۲۵۶ استثنا برای تشخیص ترافیک مجاز است")
+        try:
+            o["sniff_ips"] = ",".join(str(ipaddress.ip_network(i, strict=False)) for i in ips)
+        except ValueError:
+            raise Err("استثنای IP باید آدرس یا CIDR معتبر باشد")
+        if any(not re.fullmatch(r"(?:full:|domain:)?[A-Za-z0-9_.-]{1,253}", d) for d in domains):
+            raise Err("دامنهٔ استثنا نامعتبر است")
+        o["sniff_domains"] = ",".join(domains)
+
+    t = o["transport"]
+    if o["security"] == "tls":
+        o["max_ver"], o["resume_tls"] = strv("max_ver"), flag("resume_tls")
+        if o["max_ver"] and (o["max_ver"] not in ("1.2", "1.3") or o["max_ver"] < o["min_ver"]):
+            raise Err("حداکثر نسخهٔ TLS باید ۱.۲ یا ۱.۳ و حداقل برابر نسخهٔ پایین باشد")
+        if t == "tcp":
+            o["fallback_rules"] = _fallback_rules(g("fallback_rules"))
+    if t == "ws":
+        integer("heartbeatPeriod", 86400)
+    if t == "xhttp":
+        for k, limit in XHTTP_FIELDS.items():
+            integer(k, limit)
+    if t in ("ws", "httpupgrade", "xhttp") and strv("request_headers"):
+        headers, names = [], set()
+        for line in strv("request_headers").split("\n"):
+            if not line.strip():
+                continue
+            k, sep, v = line.partition(":")
+            k, v = k.strip(), v.strip()
+            if (not sep or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", k) or not re.fullmatch(r"[ -~]{1,1024}", v)
+                    or k.lower() in names or k.lower() in ("host", "connection", "upgrade", "content-length",
+                                                          "transfer-encoding", "proxy-authorization")
+                    or k.lower().startswith("sec-websocket-") or len(headers) >= 16):
+                raise Err("هدر نامعتبر، تکراری یا رزروشده است. Host را در فیلد خودش وارد کنید")
+            names.add(k.lower())
+            headers.append(k + ": " + v)
+        o["request_headers"] = "\n".join(headers)
+
+
+def _transport_options(o, server):
+    opts = {}
+    if o["request_headers"]:
+        opts["headers"] = dict(line.split(": ", 1) for line in o["request_headers"].splitlines())
+    if o["transport"] == "ws" and o["heartbeatPeriod"]:
+        opts["heartbeatPeriod"] = o["heartbeatPeriod"]
+    if o["transport"] == "xhttp":
+        opts.update({k: o[k] for k in XHTTP_FIELDS if o[k] and (server or k not in ("serverMaxHeaderBytes", "scMaxBufferedPosts"))})
+    return opts
+
+
+def _extend_stream(st, o, server):
+    t = o["transport"]
+    if t in ("ws", "xhttp", "httpupgrade"):
+        st[t + "Settings"].update(_transport_options(o, server))
+    if o["security"] == "tls":
+        tls = st["tlsSettings"]
+        if o["max_ver"]:
+            tls.update(minVersion=o["min_ver"], maxVersion=o["max_ver"])
+        if o["resume_tls"]:
+            tls["enableSessionResumption"] = True
+    if server:
+        opts = {k: o[k] for k in SOCKET_FIELDS if o[k]}
+        for key, field in (("tcpFastOpen", "tfo"), ("tcpMptcp", "tcpMptcp"), ("v6only", "v6only")):
+            if o[field]:
+                opts[key] = True
+        if opts:
+            st["sockopt"] = opts
+
+
+def _inbound_sniffing(o):
+    enabled = [k for k in SNIFF_TYPES if o["sniff_" + k]]
+    opts = dict(enabled=True, destOverride=enabled, routeOnly=bool(o["route_only"]))
+    if o["metadata_only"]:
+        opts["metadataOnly"] = True
+    if o["sniff_domains"]:
+        opts["domainsExcluded"] = _comma(o["sniff_domains"])
+    if o["sniff_ips"]:
+        opts["ipsExcluded"] = _comma(o["sniff_ips"])
+    return opts
+
+
 def parse_vless(d, cur=None, proto="vless"):
     """VLESS و Trojan (هر دو روی Xray با streamSettings یکسان)؛ تفاوت: Trojan فقط password دارد، flow و packetEncoding ندارد"""
     cid = cur["id"] if cur else 0
@@ -1281,7 +1425,7 @@ def parse_vless(d, cur=None, proto="vless"):
                 crt, key = _selfsigned(cn, ("IP:" if _is_ip(cn) else "DNS:") + cn.strip("[]"))
                 pki["tls_crt"], pki["tls_key"], pki["tls_cn"] = crt, key, cn
                 pki["tls_pcs"] = hashlib.sha256(ssl.PEM_cert_to_DER_cert(crt)).hexdigest()
-            o["allow_insecure"] = 1       # گواهی خودامضا → کلاینت باید اعتبارسنجی را رد کند
+            o["allow_insecure"] = 0       # Verify the certificate pin on supported clients.
     # --- Reality ---
     o["reality_dest"], o["server_names"], o["spider_x"] = strv("reality_dest"), "", strv("spider_x") or "/"
     if sec == "reality":
@@ -1308,11 +1452,10 @@ def parse_vless(d, cur=None, proto="vless"):
         if not o["fp"]:
             o["fp"] = "chrome"
     # --- fallback ---
-    o["fallback_dest"] = strv("fallback_dest")
+    o["fallback_dest"] = strv("fallback_dest") if t == "tcp" and sec == "tls" else ""
     if o["fallback_dest"]:
-        if not (t == "tcp" and sec == "tls"):
-            raise Err("Fallback فقط روی TCP + TLS کار می‌کند")
-        if not re.fullmatch(r"(\d{1,5}|[A-Za-z0-9.\-\[\]:/]+)", o["fallback_dest"]):
+        fd = o["fallback_dest"]
+        if not re.fullmatch(r"/[A-Za-z0-9./_-]{1,255}", fd) and not _fallback_port(fd):
             raise Err("Fallback dest نامعتبر است (مثلاً 80 یا 127.0.0.1:8080)")
     o["fallback_xver"] = num(g("fallback_xver"), 0, 0, 2, "xver")
     o["sniffing"], o["route_only"] = flag("sniffing"), flag("route_only")
@@ -1321,6 +1464,7 @@ def parse_vless(d, cur=None, proto="vless"):
     o["domain_strategy"] = strv("domain_strategy") or "AsIs"
     if o["domain_strategy"] not in ("AsIs", "UseIP", "UseIPv4", "UseIPv6"):
         raise Err("domainStrategy نامعتبر است")
+    _parse_xray_options(o, g, strv, flag)
     _parse_exit(o, strv, nid)
     ex = str(g("extra_stream") or "").strip()
     if ex:
@@ -1400,6 +1544,7 @@ def parse_ss(d, cur=None):
     o["domain_strategy"] = strv("domain_strategy") or "AsIs"
     if o["domain_strategy"] not in ("AsIs", "UseIP", "UseIPv4", "UseIPv6"):
         raise Err("domainStrategy نامعتبر است")
+    _parse_xray_options(o, g, strv, flag)
     _parse_exit(o, strv, nid)
     pki = pki_of(cur) if cur else {}
     n_key = SS_METHODS[o["ss_method"]]
@@ -2010,7 +2155,7 @@ def xray_build(ib):
             req["headers"] = {"Host": _comma(o["host"])}
         st["tcpSettings"] = {"header": {"type": "http", "request": req}}
     elif t == "ws":
-        st["wsSettings"] = {"path": o["path"] or "/", **({"headers": {"Host": o["host"]}} if o["host"] else {})}
+        st["wsSettings"] = {"path": o["path"] or "/", **({"host": o["host"]} if o["host"] else {})}
     elif t == "grpc":
         st["grpcSettings"] = {"serviceName": o["service_name"], "multiMode": bool(o["multi_mode"]),
                               **({"authority": o["authority"]} if o["authority"] else {})}
@@ -2036,24 +2181,25 @@ def xray_build(ib):
     elif sec == "reality":
         st["realitySettings"] = {"show": False, "dest": o["reality_dest"], "xver": 0, "serverNames": _comma(o["server_names"]),
                                  "privateKey": pki.get("reality_priv", ""), "shortIds": _comma(o["short_ids"]) or [""]}
-    if o["tfo"]:
-        st["sockopt"] = {"tcpFastOpen": True}
+    _extend_stream(st, o, True)
     if o["extra_stream"]:
         _deep_merge(st, json.loads(o["extra_stream"]))
     settings = {"clients": xray_users(ib)} if is_trojan(ib) else {"clients": xray_users(ib), "decryption": "none"}
     if o["fallback_dest"]:
         fd = o["fallback_dest"]
         settings["fallbacks"] = [{"dest": int(fd) if fd.isdigit() else fd, "xver": o["fallback_xver"]}]
+    if o["fallback_rules"]:
+        settings["fallbacks"] = o["fallback_rules"] + settings.get("fallbacks", [])
     inbound = {"tag": tag, "listen": o["listen"], "port": ib["port"], "protocol": "trojan" if is_trojan(ib) else "vless", "settings": settings, "streamSettings": st}
     if is_ss(ib):
         ssst = {"method": o["ss_method"], "network": o["ss_network"], "clients": settings["clients"]}
         if o["ss_method"].startswith("2022-"):
             ssst["password"] = pki.get("ss_key", "")
         inbound = {"tag": tag, "listen": o["listen"], "port": ib["port"], "protocol": "shadowsocks", "settings": ssst}
-        if o["tfo"]:
-            inbound["streamSettings"] = {"sockopt": {"tcpFastOpen": True}}
+        if st.get("sockopt"):
+            inbound["streamSettings"] = {"sockopt": st["sockopt"]}
     if o["sniffing"]:
-        inbound["sniffing"] = {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": bool(o["route_only"])}
+        inbound["sniffing"] = _inbound_sniffing(o)
     rules = [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]
     if o["block_bt"]:
         rules.append({"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"})
@@ -2285,6 +2431,9 @@ def vless_link(c, ci, ib):
             P.append(("host", quote(o["host"], safe="")))
         if t == "xhttp":
             P.append(("mode", o["xhttp_mode"]))
+            extra = _transport_options(o, False)
+            if extra:
+                P.append(("extra", quote(json.dumps(extra, separators=(",", ":")), safe="")))
     elif t == "grpc":
         P += [("serviceName", quote(o["service_name"], safe="")), ("mode", "multi" if o["multi_mode"] else "gun")]
         if o["authority"]:
@@ -2304,7 +2453,7 @@ def vless_link(c, ci, ib):
             P.append(("alpn", quote(o["alpn"], safe="")))
         if o["tls_mode"] == "self" and pki_of(ib).get("tls_pcs"):
             P.append(("pcs", pki_of(ib)["tls_pcs"]))      # pinnedPeerCertSha256 (Xray جدید)
-        if o["allow_insecure"]:
+        elif o["allow_insecure"]:
             P.append(("allowInsecure", "1"))
     elif sec == "reality":
         P += [("sni", _comma(o["server_names"])[0]), ("fp", o["fp"] or "chrome"), ("pbk", o["reality_pub"]),
@@ -2322,7 +2471,7 @@ def is_custom_sub(ib):
     return is_vless(ib) and bool(xcfg_of(ib).get("custom_sub"))
 
 
-def vless_client_config(c, ci, ib):
+def vless_client_config(c, ci, ib, modern=False):
     """کانفیگ کامل Xray (مثل «Custom config» در v2rayNG) برای یک کلاینت"""
     o = xcfg_of(ib)
     t, sec = o["transport"], o["security"]
@@ -2335,7 +2484,7 @@ def vless_client_config(c, ci, ib):
         ss["tcpSettings"] = {"header": {"type": "http", "request": {"path": [o["path"] or "/"],
                                                                       "headers": {"Host": [h for h in _comma(o["host"])]}}}}
     elif t == "ws":
-        ss["wsSettings"] = {"path": o["path"] or "/", "headers": ({"Host": o["host"]} if o["host"] else {})}
+        ss["wsSettings"] = {"path": o["path"] or "/", "host": o["host"]}
     elif t == "httpupgrade":
         ss["httpupgradeSettings"] = {"path": o["path"] or "/", "host": o["host"]}
     elif t == "xhttp":
@@ -2352,12 +2501,14 @@ def vless_client_config(c, ci, ib):
         if o["alpn"]:
             tl["alpn"] = _comma(o["alpn"])
         if o["tls_mode"] == "self" and pki_of(ib).get("tls_pcs"):
+            tl.pop("allowInsecure", None)  # Also covers records saved by older versions.
             tl["pinnedPeerCertSha256"] = pki_of(ib)["tls_pcs"]
         ss["tlsSettings"] = tl
     elif sec == "reality":
         ss["realitySettings"] = {"serverName": _comma(o["server_names"])[0], "fingerprint": o["fp"] or "chrome",
                                  "publicKey": o["reality_pub"], "shortId": (_comma(o["short_ids"]) or [""])[0],
                                  "spiderX": o["spider_x"] or "/"}
+    _extend_stream(ss, o, False)
     sniff = {"enabled": True, "destOverride": ["http", "tls", "quic", "fakedns"], "routeOnly": False}
     cfg = {
         "remarks": link_remark(c, ci, ib),
@@ -2386,6 +2537,18 @@ def vless_client_config(c, ci, ib):
                                "settings": {"servers": [{"address": host, "port": int(ib["endpoint_port"] or ib["port"]),
                                                          "password": ci["vuuid"], "level": 0}]},
                                "streamSettings": ss, "mux": {"enabled": False, "concurrency": -1}}
+    if modern:
+        # New Xray rejects the old nested outbound format. Keep /custom stable for older apps.
+        proxy = cfg["outbounds"][0]
+        proxy.pop("mux", None)
+        settings = proxy["settings"]
+        if "vnext" in settings:
+            node = settings["vnext"][0]
+            proxy["settings"] = dict(node["users"][0], address=node["address"], port=node["port"])
+        else:
+            proxy["settings"] = settings["servers"][0]
+        if sec == "tls":
+            ss["tlsSettings"].pop("allowInsecure", None)
     return cfg
 
 
@@ -3017,11 +3180,12 @@ def norm_link(L):
         extra_allowed=check_cidrs(L.get("extra_allowed"), "Extra AllowedIPs"))
 
 
-def add_or_update_link(cid, ib, L):
+def add_or_update_link(cid, ib, L, sync=True):
     if is_l2tp(ib) or is_ovpn(ib) or is_vless(ib):      # L2TP/OpenVPN/VLESS: تنظیم جدا ندارد؛ فقط یوزر/گواهی/UUID ساخته می‌شود
         if not q("SELECT 1 FROM client_inbound WHERE client_id=? AND inbound_id=?", (cid, ib["id"]), True):
             x("INSERT INTO client_inbound(client_id,inbound_id,ip4,keepalive) VALUES(?,?,'',-1)", (cid, ib["id"]))
-        sync_inbound_clients(ib["id"])
+        if sync:
+            sync_inbound_clients(ib["id"])
         return
     n = norm_link(L)
     cur = q("SELECT * FROM client_inbound WHERE client_id=? AND inbound_id=?", (cid, ib["id"]), True)
@@ -3047,7 +3211,8 @@ def add_or_update_link(cid, ib, L):
         x("""INSERT INTO client_inbound(client_id,inbound_id,ip4,allowed_ips,keepalive,dns,mtu,extra_allowed)
              VALUES(?,?,?,?,?,?,?,?)""",
           (cid, ib["id"], ip4, n["allowed_ips"], n["keepalive"], n["dns"], n["mtu"], n["extra_allowed"]))
-    sync_inbound_clients(ib["id"])
+    if sync:
+        sync_inbound_clients(ib["id"])
 
 
 def parse_client_basic(d):
@@ -3617,10 +3782,11 @@ def ser_client(c):
                            "down_bytes", "expiry", "note", "created", "last_seen", "reset_period", "owner_id", "ext_id", "max_users")}
     d["state"] = client_state(c)
     d["sub_url"] = f"{base_url()}/sub/{c['token']}"
-    d["custom_sub_url"] = ""
+    d["custom_sub_url"] = d["custom_sub_flat_url"] = ""
     for l_ in links:
         if l_["ib_proto"] in ("vless", "ss", "trojan") and l_["vuuid"] and is_custom_sub(q("SELECT * FROM inbounds WHERE id=?", (l_["inbound_id"],), True)):
             d["custom_sub_url"] = f"{base_url()}/sub/{c['token']}/custom"
+            d["custom_sub_flat_url"] = d["custom_sub_url"] + "?format=flat"
             break
     d["online"] = any(l["last_hs"] and now() - l["last_hs"] < 180 for l in links)
     d["links"] = [dict(inbound_id=l["inbound_id"], ib_name=l["ib_name"], ip4=l["ip4"], ip6=l["ip6"],
@@ -5435,6 +5601,68 @@ def dashboard():
                    health=health_snapshot())
 
 
+def _bulk_inbounds(rows, targets, attach):
+    if (not isinstance(targets, list) or not 1 <= len(targets) <= 32
+            or any(type(i) is not int or not 0 < i < 2**63 for i in targets)
+            or len(set(targets)) != len(targets) or len(rows) * len(targets) > 500):
+        raise Err("۱ تا ۳۲ اینباند و حداکثر ۵۰۰ اتصال در هر عملیات انتخاب کنید")
+    inbounds = [q("SELECT * FROM inbounds WHERE id=?", (iid,), True) for iid in targets]
+    if any(not ib or (attach and not ib["enabled"]) for ib in inbounds):
+        raise Err("اینباند وجود ندارد یا برای اتصال فعال نیست")
+    return inbounds
+
+
+def _prepare_bulk_certs(ids, targets):
+    """OpenSSL may take seconds. Do not hold the panel's SQLite lock while signing."""
+    result = {}
+    for ib in _bulk_inbounds(ids, targets, True):
+        if not is_ovpn(ib):
+            continue
+        iid = ib["id"]
+        existing = {r[0] for r in q("SELECT client_id FROM client_inbound WHERE inbound_id=?", (iid,))}
+        pki, kt = pki_of(ib), ovpn_of(ib)["keytype"]
+        for cid in ids:
+            if cid not in existing:
+                owned(cid)
+                cn = "c" + secrets.token_hex(6)
+                crt, key = ovpn_sign(pki, cn, False, kt)
+                result[iid, cid] = (ib["pki"], kt, cn, crt, key)
+    return result
+
+
+def _bulk_links(rows, targets, attach, certs):
+    """Recheck all membership and issuer data inside the bulk transaction."""
+    inbounds = _bulk_inbounds(rows, targets, attach)
+    current = {r["id"]: client_inbounds(r["id"]) for r in rows}
+    if not attach:
+        enabled = {r[0] for r in q("SELECT id FROM inbounds WHERE enabled=1")}
+        for links in current.values():
+            if links.intersection(targets) and not (links.difference(targets) & enabled):
+                raise Err("حداقل یک اینباند فعال برای هر کاربر باقی بگذارید")
+    affected = set()
+    for ib in inbounds:
+        iid = ib["id"]
+        changed = [cid for cid, links in current.items() if (iid in links) != attach]
+        if not changed:
+            continue
+        if attach and is_ovpn(ib):
+            for cid in changed:
+                issued = certs.get((iid, cid))
+                if not issued or issued[:2] != (ib["pki"], ovpn_of(ib)["keytype"]):
+                    raise Err("مشخصات OpenVPN تغییر کرده، فهرست را تازه کنید و دوباره تلاش کنید")
+                x("""INSERT INTO client_inbound(client_id,inbound_id,ip4,keepalive,ovpn_cn,ovpn_crt,ovpn_key)
+                     VALUES(?,?,'',-1,?,?,?)""", (cid, iid, *issued[2:]))
+        elif attach:
+            for cid in changed:
+                add_or_update_link(cid, ib, {}, sync=False)
+            sync_inbound_clients(iid)
+        else:
+            _db.executemany("DELETE FROM client_inbound WHERE client_id=? AND inbound_id=?",
+                            [(cid, iid) for cid in changed])
+        affected.add(iid)
+    return affected
+
+
 @app.post("/api/clients/bulk")
 @auth_adm
 def client_bulk():
@@ -5445,7 +5673,10 @@ def client_bulk():
     if (not isinstance(ids, list) or not 1 <= len(ids) <= 100
             or any(type(i) is not int or not 0 < i < 2**63 for i in ids) or len(set(ids)) != len(ids)):
         raise Err("بین ۱ تا ۱۰۰ کاربر متفاوت انتخاب کنید")
-    if action not in ("renew", "add", "set", "enable", "disable"):
+    linking = action in ("attach", "detach")
+    if linking and g.role != "super":
+        return jsonify(error="مدیریت گروهی اتصال‌ها فقط برای مدیر اصلی در دسترس است"), 403
+    if not linking and action not in ("renew", "add", "set", "enable", "disable"):
         raise Err("عملیات نامعتبر است")
     amount = str(data.get("amount", "")).strip()
     if action == "renew" and (not re.fullmatch(r"[0-9]{1,5}", amount) or not 1 <= int(amount) <= 36500):
@@ -5454,6 +5685,8 @@ def client_bulk():
         if not re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,3})?", amount) or float(amount) <= 0:
             raise Err("حجم مثبت را به گیگابایت وارد کنید")
         size = _gb_bytes(amount)
+    targets = data.get("inbound_ids")
+    certs = _prepare_bulk_certs(ids, targets) if action == "attach" else {}
     affected = set()
     with LOCK:
         _db.execute("BEGIN IMMEDIATE")
@@ -5461,30 +5694,33 @@ def client_bulk():
             if action != "disable":
                 require_active_admin()
             rows = [owned(cid) for cid in ids]
-            for c in rows:
-                cid = c["id"]
-                if action == "renew":
-                    if not c["expiry"]:
-                        raise Err("کاربر بدون تاریخ انقضا را از انتخاب خارج کنید")
-                    x("UPDATE clients SET expiry=? WHERE id=?", (max(now(), c["expiry"])+86400*int(amount), cid))
-                elif action in ("add", "set"):
-                    if action == "add" and not c["limit_bytes"]:
-                        raise Err("اشتراک نامحدود نیازی به افزایش حجم ندارد")
-                    cap = size if action == "set" else size+c["limit_bytes"]
-                    if cap >= 2**63 or cap <= c["up_bytes"]+c["down_bytes"]:
-                        raise Err("سقف جدید باید از میزان مصرف تک‌تک کاربران بیشتر باشد")
-                    x("UPDATE clients SET limit_bytes=? WHERE id=?", (cap, cid))
-                elif action == "disable":
-                    x("UPDATE clients SET enabled=0,reason='disabled' WHERE id=?", (cid,))
-                elif usage_state(c) != "active":
-                    raise Err("ابتدا حجم یا اعتبار اشتراک‌های تمام‌شده را تمدید کنید")
-                if action == "enable" or (action != "disable" and c["reason"] in ("limit", "expired")
-                                          and usage_state(owned(cid)) == "active"):
-                    x("UPDATE clients SET enabled=1,reason='' WHERE id=?", (cid,))
-                # Pure quota/date changes do not require rewriting an active interface.
-                updated = owned(cid)
-                if updated["enabled"] != c["enabled"] or usage_state(updated) != usage_state(c):
-                    affected.update(client_inbounds(cid))
+            if linking:
+                affected = _bulk_links(rows, targets, action == "attach", certs)
+            else:
+                for c in rows:
+                    cid = c["id"]
+                    if action == "renew":
+                        if not c["expiry"]:
+                            raise Err("کاربر بدون تاریخ انقضا را از انتخاب خارج کنید")
+                        x("UPDATE clients SET expiry=? WHERE id=?", (max(now(), c["expiry"])+86400*int(amount), cid))
+                    elif action in ("add", "set"):
+                        if action == "add" and not c["limit_bytes"]:
+                            raise Err("اشتراک نامحدود نیازی به افزایش حجم ندارد")
+                        cap = size if action == "set" else size+c["limit_bytes"]
+                        if cap >= 2**63 or cap <= c["up_bytes"]+c["down_bytes"]:
+                            raise Err("سقف جدید باید از میزان مصرف تک‌تک کاربران بیشتر باشد")
+                        x("UPDATE clients SET limit_bytes=? WHERE id=?", (cap, cid))
+                    elif action == "disable":
+                        x("UPDATE clients SET enabled=0,reason='disabled' WHERE id=?", (cid,))
+                    elif usage_state(c) != "active":
+                        raise Err("ابتدا حجم یا اعتبار اشتراک‌های تمام‌شده را تمدید کنید")
+                    if action == "enable" or (action != "disable" and c["reason"] in ("limit", "expired")
+                                              and usage_state(owned(cid)) == "active"):
+                        x("UPDATE clients SET enabled=1,reason='' WHERE id=?", (cid,))
+                    # Pure quota/date changes do not require rewriting an active interface.
+                    updated = owned(cid)
+                    if updated["enabled"] != c["enabled"] or usage_state(updated) != usage_state(c):
+                        affected.update(client_inbounds(cid))
             _db.commit()
         except BaseException:
             _db.rollback()
@@ -6511,7 +6747,7 @@ def api_docs_html(base):
     H.append(ep("DELETE", "/api/v1/clients/{id}", "کلاینت را برای همیشه حذف می‌کند.",
                 ex='curl -X DELETE -H "Authorization: Bearer $KEY" @@B@@/api/v1/clients/12'))
     H.append("<h3>لینک اشتراک (sub_url)</h3><p>همان <code>sub_url</code> را به مشتری بدهید. برنامه‌های کلاینت (V2Ray، Hiddify، Streisand، …) آن را به‌صورت اشتراک می‌خوانند و مرورگر یک صفحه‌ی زیبا با QR و آموزش نشان می‌دهد. پارامترهای اختیاری: <code>?format=raw</code> (لینک‌های خام)، <code>?format=json</code>، <code>?format=conf</code>، <code>?inbound=ID</code> (فقط یک اینباند). فایل تک‌تک: <code>/sub/&lt;token&gt;/&lt;inbound_id&gt;.conf</code> (یا <code>.ovpn</code>) و QR: <code>/sub/&lt;token&gt;/link.svg</code>. وقتی حجم/زمان کلاینت تمام شود لینک اشتراک 403 می‌دهد. نام هر کانفیگ داخل اپ کلاینت «داینامیک» است (مثلاً <code>🟢 آلمان | 12.3 GB | 20 روز</code>) و قالبش از «تنظیمات ← تنظیمات اشتراک» عوض می‌شود؛ مقدارها هر بار که اپ اشتراک را آپدیت کند تازه می‌شوند.</p>")
-    H.append("<h3>ساب کاستوم (کانفیگ کامل JSON برای VLESS)</h3><p>در تنظیمات هر اینباند VLESS (تب «VLESS») گزینه‌ی «ساب کاستوم» هست. اگر روشن باشد، آن اینباند از ساب معمولی خارج می‌شود و کانفیگ هر کلاینت به‌صورت یک کانفیگ کامل Xray (مثل «Custom config» در v2rayNG؛ با پراکسی محلی socks روی 10808 و http روی 10809) در لینک جداگانه‌ی <code>/sub/&lt;token&gt;/custom</code> می‌آید؛ خروجی یک آرایه‌ی JSON است و هر عضو <code>remarks</code> دارد. این لینک در پاسخ کلاینت‌ها با کلید <code>custom_sub_url</code> برمی‌گردد (اگر کلاینت هیچ اینباند کاستومی نداشته باشد خالی است). هدرهای حجم/زمان (<code>Subscription-Userinfo</code>) مثل ساب معمولی هستند و با اتمام حجم/زمان، پاسخ 403 می‌شود.</p>")
+    H.append("<h3>ساب کاستوم (کانفیگ کامل JSON برای VLESS، Trojan و Shadowsocks)</h3><p>در تنظیمات اینباندهای Xray (تب «اتصال») گزینه‌ی «ساب کاستوم» هست. اگر روشن باشد، آن اینباند از ساب معمولی خارج می‌شود و کانفیگ هر کلاینت به‌صورت یک کانفیگ کامل Xray (مثل «Custom config» در v2rayNG؛ با پراکسی محلی socks روی 10808 و http روی 10809) در لینک جداگانه‌ی <code>/sub/&lt;token&gt;/custom</code> می‌آید؛ خروجی یک آرایه‌ی JSON است و هر عضو <code>remarks</code> دارد. این لینک در پاسخ کلاینت‌ها با کلید <code>custom_sub_url</code> و برای هسته‌های جدید با کلید <code>custom_sub_flat_url</code> برمی‌گردد (اگر کلاینت هیچ اینباند کاستومی نداشته باشد خالی است). هدرهای حجم/زمان (<code>Subscription-Userinfo</code>) مثل ساب معمولی هستند و با اتمام حجم/زمان، پاسخ 403 می‌شود.</p>")
     H.append("<h3>اینباند Shadowsocks</h3><p>پروتکل <code>ss</code> (Shadowsocks روی Xray) مثل VLESS قابل ساخت است و روی نودها هم کار می‌کند. متدها: <code>2022-blake3-aes-128-gcm</code> (پیشنهادی)، <code>2022-blake3-aes-256-gcm</code> و AEAD قدیمی (<code>aes-128-gcm</code>، <code>aes-256-gcm</code>، <code>chacha20-ietf-poly1305</code>، <code>xchacha20-ietf-poly1305</code>)؛ شبکه TCP، UDP یا هر دو. هر کلاینت کلید/رمز مخصوص خودش را دارد و در <code>links[].vlink</code> به‌صورت لینک <code>ss://</code> (فرمت SIP002 / SIP022) برمی‌گردد؛ مصرف، محدودیت حجم/زمان، <code>max_users</code>، نام داینامیک و ساب کاستوم دقیقاً مثل VLESS کار می‌کنند. در <code>GET /api/v1/inbounds</code> مقدار <code>proto</code> برابر <code>ss</code> است.</p>")
     H.append("<h3>اینباند Trojan</h3><p>پروتکل <code>trojan</code> (Trojan روی Xray) با همان تنظیمات ترنسپورت و امنیت VLESS ساخته می‌شود: TCP، WebSocket، gRPC، HTTPUpgrade، xHTTP و mKCP با امنیت TLS (پیش‌فرض)، Reality یا بدون امنیت (فقط پشت CDN)، به‌همراه SNI، ALPN، Fingerprint، Fallback، Sniffing و نود. Trojan فیلد flow و packetEncoding ندارد. هر کلاینت یک password تصادفی مخصوص خودش دارد که در <code>links[].vlink</code> به‌صورت لینک <code>trojan://</code> برمی‌گردد؛ مصرف، محدودیت حجم/زمان، <code>max_users</code>، نام داینامیک و ساب کاستوم دقیقاً مثل VLESS کار می‌کنند. در <code>GET /api/v1/inbounds</code> مقدار <code>proto</code> برابر <code>trojan</code> است.</p>")
     H.append("<h3>محدودیت کاربر هم‌زمان (max_users)</h3><p>مقدار <code>max_users</code> هر کلاینت (پیش‌فرض 0 = نامحدود) تعیین می‌کند چند نفر هم‌زمان می‌توانند با آن اشتراک وصل باشند. پنل هر ~5 ثانیه بررسی می‌کند و نفر اضافه را بلاک می‌کند؛ نفر(های) اول که قبلاً وصل بوده‌اند می‌مانند. رفتار هر پروتکل:</p><ul>"
@@ -7316,7 +7552,8 @@ def sub_custom(token):
     c, items = sub_data(token)
     if client_state(c) != "active":
         return Response("subscription inactive", status=403, mimetype="text/plain")
-    cfgs = [vless_client_config(c, ci, ib) for ci, ib in items if is_custom_sub(ib) and ci["vuuid"]]
+    modern = request.args.get("format") == "flat"
+    cfgs = [vless_client_config(c, ci, ib, modern) for ci, ib in items if is_custom_sub(ib) and ci["vuuid"]]
     title = setting("sub_title", "WireGuard")
     hdr = {"Subscription-Userinfo": f"upload={c['up_bytes']}; download={c['down_bytes']}; total={c['limit_bytes']}; expire={c['expiry']}",
            "Profile-Update-Interval": setting("update_interval", "12"),
@@ -8232,7 +8469,9 @@ function inbHTML(){return `<div class="bar2"><span></span><button class="p" oncl
  <span>Endpoint: <b>${esc(i.endpoint||'(آدرس پنل)')}${i.endpoint_port?':'+i.endpoint_port:''}</b></span><span>DNS: <b>${esc(i.dns||'—')}</b></span>
  <span>MTU: <b>${i.mtu||'پیش‌فرض'}</b></span><span>کلاینت: <b>${i.clients}</b></span>
  ${i.proto==='l2tp'?`<span style="cursor:pointer" onclick="copy('${esc(i.psk)}')">IPsec PSK: <b>${esc(i.psk)}</b></span>`:i.proto==='ovpn'?`<span>رمزنگاری: <b>${esc(i.ovpn.cipher)}</b></span>${i.ovpn.tlscrypt?'<span>tls-crypt</span>':''}`:i.proto==='ss'?`<span>${esc(i.xcfg.ss_method)}</span><span>${esc(i.xcfg.ss_network)}</span>`:(i.proto==='vless'||i.proto==='trojan')?`<span>${esc(i.xcfg.transport)} + <b>${esc(i.xcfg.security)}</b></span>${i.xcfg.flow?`<span>${esc(i.xcfg.flow)}</span>`:''}${i.xcfg.security==='reality'?`<span style="cursor:pointer" onclick="copy('${esc(i.xcfg.reality_pub)}')">Public Key: <b>${esc((i.xcfg.reality_pub||'').slice(0,12))}…</b></span><span>SNI: <b>${esc((i.xcfg.server_names||'').split(',')[0])}</b></span>`:''}`:`<span style="cursor:pointer" onclick="copy('${esc(i.public_key)}')">کلید عمومی: <b>${esc(i.public_key.slice(0,12))}…</b></span>`}</div>
- <div class="acts"><button class="s" onclick="editInb(${i.id})">ویرایش</button><button class="s" onclick="showConf(${i.id})">کانفیگ سرور</button>
+ <div class="acts"><button class="s" onclick="editInb(${i.id})">ویرایش</button>
+ ${i.proto==='l2tp'?'':`<button class="s" onclick="cloneInb(${i.id})">ساخت مشابه</button>`}
+ <button class="s" onclick="showConf(${i.id})">کانفیگ سرور</button>
  <button class="s" onclick="act(()=>api('/inbounds/${i.id}/restart','POST'),'ری‌استارت شد')">ری‌استارت</button>
  <button class="s" onclick="act(()=>api('/inbounds/${i.id}/toggle','POST'))">${i.enabled?'غیرفعال‌سازی':'فعال‌سازی'}</button>
  <button class="s d" onclick="delInb(${i.id},'${esc(i.name)}')">حذف</button></div></article>`).join('')||'<div class="empty">هنوز اینباندی نساخته‌اید. اول یکی بسازید، بعد کلاینت اضافه کنید.</div>')}
@@ -8285,7 +8524,7 @@ const INB=[{s:'اصلی',tab:'پایه'},
  {k:'client_keepalive',l:'PersistentKeepalive (ثانیه)',t:'number',h:'۰ = خاموش، ۲۵ = پیشنهادی پشت NAT',p:'wg'},
  {k:'use_psk',l:'PresharedKey جداگانه برای هر کلاینت (امنیت بیشتر)',t:'check',p:'wg'},
  {k:'exclude_sub',l:'حذف از اشتراک‌ها (کلاینت‌ها این اینباند را در لینک ساب نمی‌بینند)',t:'check'},
- {k:'x_custom_sub',l:'می‌خوای کانفیگ‌های این اینباند توی «ساب کاستوم» باشه؟ (کانفیگ کامل JSON مثل v2rayNG، به‌جای لینک)',t:'check',sw:1,p:'vless ss trojan',h:'روشن: این اینباند از ساب معمولی خارج می‌شود و کانفیگ‌هایش (JSON کامل Xray با پراکسی محلی 10808/10809) در لینک جداگانهٔ «ساب کاستوم» هر کلاینت می‌آید (آدرس: ساب/custom). خاموش: مثل قبل با لینک vless:// در ساب معمولی.'},
+ {k:'x_custom_sub',l:'می‌خوای کانفیگ‌های این اینباند توی «ساب کاستوم» باشه؟ (کانفیگ کامل JSON مثل v2rayNG، به‌جای لینک)',t:'check',sw:1,p:'vless ss trojan',h:'روشن: این اینباند از ساب معمولی خارج می‌شود و کانفیگ‌هایش (JSON کامل Xray با پراکسی محلی 10808/10809) در لینک جداگانهٔ «ساب کاستوم» هر کلاینت می‌آید (آدرس: ساب/custom). خاموش: لینک عادی پروتکل در ساب معمولی.'},
  {s:'تنظیمات OpenVPN',tab:'OpenVPN',p:'ovpn'},
  {k:'v_transport',l:'ترنسپورت',t:'select',p:'ovpn',opts:[['udp','UDP — سریع‌تر (پیشنهادی)'],['tcp','TCP — برای شبکه‌های محدود، مثلاً پورت 443']]},
  {k:'v_cipher',l:'رمزنگاری دیتا',t:'select',p:'ovpn',opts:[['AES-256-GCM','AES-256-GCM (پیشنهادی)'],['AES-128-GCM','AES-128-GCM'],['CHACHA20-POLY1305','CHACHA20-POLY1305 (موبایل/مودم بدون AES سخت‌افزاری)'],['AES-256-CBC','AES-256-CBC (قدیمی)'],['AES-128-CBC','AES-128-CBC (قدیمی)']]},
@@ -8320,28 +8559,48 @@ const INB=[{s:'اصلی',tab:'پایه'},
  {k:'x_sni',l:'SNI',p:'vless trojan',w:'x_security=tls',ph:'example.com',h:'خالی = آدرس سرور'},
  {k:'x_alpn',l:'ALPN (با کاما)',p:'vless trojan',w:'x_security=tls',ph:'h2,http/1.1'},
  {k:'x_min_ver',l:'حداقل نسخه TLS',t:'select',p:'vless trojan',w:'x_security=tls',opts:[['1.2','1.2'],['1.3','1.3'],['1.1','1.1'],['1.0','1.0']]},
+ {k:'x_max_ver',l:'حداکثر نسخه TLS',t:'select',p:'vless trojan',w:'x_security=tls',opts:[['','پیش‌فرض هسته'],['1.3','1.3'],['1.2','1.2']]},
+ {k:'x_resume_tls',l:'ازسرگیری نشست TLS',t:'check',p:'vless trojan',w:'x_security=tls'},
  {k:'x_reject_sni',l:'رد SNI ناشناخته (rejectUnknownSni)',t:'check',p:'vless trojan',w:'x_security=tls'},
- {k:'x_allow_insecure',l:'کلاینت اعتبارسنجی گواهی را رد کند (allowInsecure)',t:'check',p:'vless trojan',w:'x_security=tls'},
+ {k:'x_allow_insecure',l:'allowInsecure برای کلاینت قدیمی (ناامن)',t:'check',p:'vless trojan',w:'x_security=tls,x_tls_mode=files|panel'},
  {s:'جزئیات ترنسپورت',tab:'ترنسپورت',p:'vless trojan'},
  {k:'x_tcp_header',l:'Header TCP',t:'select',p:'vless trojan',w:'x_transport=tcp',opts:[['none','none'],['http','http (استتار HTTP)']]},
  {k:'x_path',l:'Path',p:'vless trojan',w:'x_transport=ws|httpupgrade|xhttp|tcp',ph:'/'},
  {k:'x_host',l:'Host',p:'vless trojan',w:'x_transport=ws|httpupgrade|xhttp|tcp',h:'برای WS/CDN معمولاً همان دامنه'},
  {k:'x_xhttp_mode',l:'حالت xHTTP',t:'select',p:'vless trojan',w:'x_transport=xhttp',opts:[['auto','auto'],['packet-up','packet-up'],['stream-up','stream-up'],['stream-one','stream-one']]},
+ {k:'x_request_headers',l:'هدرهای سفارشی درخواست',t:'textarea',p:'vless trojan',w:'x_transport=ws|httpupgrade|xhttp',h:'هر خط مانند X-Region: eu. اطلاعات محرمانه ننویسید. برای انتقال همهٔ تنظیمات به کلاینت از ساب کاستوم استفاده کنید.'},
+ {k:'x_heartbeatPeriod',l:'فاصلهٔ Heartbeat در WebSocket (ثانیه)',t:'number',p:'vless trojan',w:'x_transport=ws',h:'۰ یعنی پیش‌فرض هسته. در ساب کاستوم اعمال می‌شود.'},
+ {k:'x_scMaxEachPostBytes',l:'حداکثر حجم هر POST (بایت)',t:'number',p:'vless trojan',w:'x_transport=xhttp',h:'صفر در گزینه‌های زیر یعنی پیش‌فرض هسته.'},
+ {k:'x_scMinPostsIntervalMs',l:'حداقل فاصلهٔ POSTها (میلی‌ثانیه)',t:'number',p:'vless trojan',w:'x_transport=xhttp'},
+ {k:'x_scMaxBufferedPosts',l:'حداکثر POST در صف سرور',t:'number',p:'vless trojan',w:'x_transport=xhttp'},
+ {k:'x_serverMaxHeaderBytes',l:'حداکثر اندازهٔ هدر سرور (بایت)',t:'number',p:'vless trojan',w:'x_transport=xhttp'},
  {k:'x_service_name',l:'Service Name (gRPC)',p:'vless trojan',w:'x_transport=grpc',h:'خالی = تصادفی'},
  {k:'x_authority',l:'Authority (gRPC)',p:'vless trojan',w:'x_transport=grpc'},
  {k:'x_multi_mode',l:'Multi Mode (gRPC)',t:'check',p:'vless trojan',w:'x_transport=grpc'},
  {k:'x_kcp_header',l:'Header mKCP',t:'select',p:'vless trojan',w:'x_transport=kcp',opts:[['none','none'],['srtp','srtp'],['utp','utp'],['wechat-video','wechat-video'],['dtls','dtls'],['wireguard','wireguard']]},
  {k:'x_kcp_seed',l:'Seed (mKCP)',p:'vless trojan',w:'x_transport=kcp'},
  {s:'Fallback، Sniffing و مسیریابی',tab:'Sniffing و مسیر',p:'vless ss trojan'},
- {k:'x_fallback_dest',l:'Fallback Dest (فقط TCP + TLS)',p:'vless trojan',w:'x_transport=tcp,x_security=tls',ph:'80 یا 127.0.0.1:8080',h:'درخواست‌های غیر VLESS/Trojan به این مقصد می‌روند (مثلاً یک وب‌سایت).'},
+ {k:'x_fallback_rules',l:'قوانین Fallback',p:'vless trojan',w:'x_transport=tcp,x_security=tls',t:'fallbacks',h:'برای هر مقصد حداقل یکی از شرط‌های SNI، ALPN یا مسیر را مشخص کنید.'},
+ {k:'x_fallback_dest',l:'مقصد پیش‌فرض Fallback',p:'vless trojan',w:'x_transport=tcp,x_security=tls',ph:'80 یا 127.0.0.1:8080',h:'درخواست‌های غیر VLESS/Trojan به این مقصد می‌روند (مثلاً یک وب‌سایت).'},
  {k:'x_fallback_xver',l:'Fallback xver (PROXY protocol)',t:'number',p:'vless trojan',w:'x_transport=tcp,x_security=tls'},
- {k:'x_sniffing',l:'Sniffing (تشخیص http/tls/quic)',t:'check',p:'vless ss trojan'},
+ {k:'x_sniffing',l:'تشخیص ترافیک (Sniffing)',t:'check',p:'vless ss trojan'},
+ ...['http','tls','quic'].map(k=>({k:'x_sniff_'+k,l:'تشخیص '+k.toUpperCase(),t:'check',p:'vless ss trojan',w:'x_sniffing=1'})),
+ {k:'x_metadata_only',l:'فقط فراداده (Metadata Only)',t:'check',p:'vless ss trojan',w:'x_sniffing=1',h:'محتوای بسته‌ها برای تشخیص پروتکل خوانده نمی‌شود.'},
+ {k:'x_sniff_domains',l:'دامنه‌های مستثنا از Sniffing',p:'vless ss trojan',w:'x_sniffing=1',ph:'domain:example.org, full:a.example.org'},
+ {k:'x_sniff_ips',l:'IP یا شبکه‌های مستثنا از Sniffing',p:'vless ss trojan',w:'x_sniffing=1',ph:'192.168.0.0/16, ::1'},
  {k:'x_route_only',l:'Route Only (فقط برای مسیریابی)',t:'check',p:'vless ss trojan',w:'x_sniffing=1'},
  {k:'x_block_bt',l:'مسدود کردن BitTorrent',t:'check',p:'vless ss trojan',h:'نیاز به Sniffing فعال دارد.'},
  {k:'x_block_private',l:'مسدود کردن آی‌پی‌های خصوصی/محلی (جلوگیری از دسترسی به شبکهٔ سرور)',t:'check',p:'vless ss trojan'},
  {k:'x_domain_strategy',l:'Domain Strategy خروجی',t:'select',p:'vless ss trojan',opts:[['AsIs','AsIs'],['UseIP','UseIP'],['UseIPv4','UseIPv4'],['UseIPv6','UseIPv6']]},
+ {s:'تنظیمات سوکت سرور',tab:'سوکت',p:'vless ss trojan'},
  {k:'x_listen',l:'Listen',p:'vless ss trojan',ph:'0.0.0.0',h:'برای IPv6 هم: ::'},
  {k:'x_tfo',l:'TCP Fast Open',t:'check',p:'vless ss trojan'},
+ {k:'x_v6only',l:'فقط IPv6',t:'check',p:'vless ss trojan',h:'نیازمند Listen روی آدرس IPv6 است.'},
+ {k:'x_tcpMptcp',l:'TCP چندمسیره (MPTCP)',t:'check',p:'vless ss trojan',h:'به پشتیبانی سیستم‌عامل نیاز دارد.'},
+ {k:'x_tcpKeepAliveIdle',l:'شروع KeepAlive پس از بی‌کاری (ثانیه)',t:'number',p:'vless ss trojan',h:'صفر در این بخش یعنی پیش‌فرض سیستم.'},
+ {k:'x_tcpKeepAliveInterval',l:'فاصلهٔ KeepAlive (ثانیه)',t:'number',p:'vless ss trojan'},
+ {k:'x_tcpUserTimeout',l:'مهلت تأیید دادهٔ TCP (میلی‌ثانیه)',t:'number',p:'vless ss trojan'},
+ {k:'x_tcpMaxSeg',l:'حداکثر اندازهٔ قطعه TCP (MSS بر حسب بایت)',t:'number',p:'vless ss trojan'},
  {k:'x_extra_stream',l:'JSON اضافه برای streamSettings (پیشرفته)',t:'textarea',p:'vless trojan',h:'مثلاً {"sockopt":{"tcpKeepAliveIdle":300}} — با تنظیمات بالا ادغام می‌شود.'},
  {s:'پیشرفته (سرور)',tab:'پیشرفته'},
 
@@ -8352,15 +8611,28 @@ const INB=[{s:'اصلی',tab:'پایه'},
  {k:'pre_up',l:'PreUp (هر خط یک دستور)',t:'textarea',p:'wg'},{k:'post_up',l:'PostUp',t:'textarea',p:'wg'},
  {k:'pre_down',l:'PreDown',t:'textarea',p:'wg'},{k:'post_down',l:'PostDown',t:'textarea',p:'wg'},
  ...AWG_FIELDS];
+function fallbackRow(r={}){
+ const input=(k,label,ph)=>`<label>${label}<input data-rule="${k}" value="${esc(r[k])}" placeholder="${ph}" dir="ltr"></label>`;
+ const sel=(k,label,opts)=>`<label>${label}<select data-rule="${k}">${opts.map(x=>`<option value="${x}" ${String(r[k])===x?'selected':''}>${x||'همه'}</option>`).join('')}</select></label>`;
+ return `<div class="fallbackRow" style="border:1px solid var(--line);padding:12px;border-radius:14px;margin-block:10px">
+ ${input('name','SNI','site.example')}${sel('alpn','ALPN',['','http/1.1','h2'])}${input('path','مسیر','/app')}
+ ${input('dest','مقصد','127.0.0.1:8080')}${sel('xver','PROXY',['0','1','2'])}
+ <button type="button" class="s" onclick="this.closest('.fallbackRow').remove()">حذف قانون</button></div>`
+}
+function collectFallbacks(e){
+ return Array.from(e.children,row=>Object.fromEntries(Array.from(row.querySelectorAll('[data-rule]'),f=>[f.dataset.rule,f.value.trim()])))
+}
 function fieldHTML(f,v,edit){const h=fieldInner(f,v,edit);return (f.p||f.w)&&h?`<div ${f.p?`data-p="${f.p}"`:''} ${f.w?`data-w="${f.w}"`:''}>${h}</div>`:h}
 function fieldInner(f,v,edit){
  if(f.s)return `<h4>${f.s}</h4>`;if(f.edit&&!edit)return '';if(f.t==='html')return f.html;if(f.t==='btn')return `<div class="fg"><button type="button" class="s" onclick="${f.on}">${f.l}</button></div>`;
  let val=v[f.k];if(val==null)val='';const id='f_'+f.k;const h=f.h?`<small>${f.h}</small>`:'';
+ if(f.t==='fallbacks')return `<div class="fg"><label>${f.l}</label>${h}<div id="${id}">${(val||[]).map(fallbackRow).join('')}</div>
+ <button type="button" class="s" onclick="this.previousElementSibling.insertAdjacentHTML('beforeend',fallbackRow())">+ افزودن قانون</button></div>`;
  if(f.t==='check')return `<div class="fg"><label class="chk${f.sw?' swl':''}"><input type="checkbox" ${f.sw?'class="sw"':''} id="${id}" ${val?'checked':''}> ${f.l}</label>${h}</div>`;
  if(f.t==='select')return `<div class="fg"><label>${f.l}</label><select id="${id}" ${f.lock&&edit?'disabled':''}>${(typeof f.opts==='function'?f.opts():f.opts).map(([a,b])=>`<option value="${a}" ${String(val)===a?'selected':''}>${b}</option>`).join('')}</select>${h}</div>`;
  if(f.t==='textarea')return `<div class="fg"><label>${f.l}</label><textarea id="${id}" spellcheck="false">${esc(val)}</textarea>${h}</div>`;
  return `<div class="fg"><label>${f.l}</label><input id="${id}" type="${f.t==='number'?'number':f.t||'text'}" value="${esc(val)}" placeholder="${esc(f.ph||'')}" ${f.rtl?'style="direction:rtl;text-align:right"':''}>${h}</div>`}
-function collect(fields,edit){const o={};for(const f of fields){if(f.s||f.t==='btn'||f.t==='html'||(f.edit&&!edit))continue;const e=$('#f_'+f.k);const v=f.t==='check'?e.checked:e.value;if(f.k.startsWith('o_')){(o.obf=o.obf||{})[f.k.slice(2)]=v}else if(f.k.startsWith('v_')){(o.ovpn=o.ovpn||{})[f.k.slice(2)]=v}else if(f.k.startsWith('x_')){(o.xcfg=o.xcfg||{})[f.k.slice(2)]=v}else o[f.k]=v}return o}
+function collect(fields,edit){const o={};for(const f of fields){if(f.s||f.t==='btn'||f.t==='html'||(f.edit&&!edit))continue;const e=$('#f_'+f.k);const v=f.t==='fallbacks'?collectFallbacks(e):f.t==='check'?e.checked:e.value;if(f.k.startsWith('o_')){(o.obf=o.obf||{})[f.k.slice(2)]=v}else if(f.k.startsWith('v_')){(o.ovpn=o.ovpn||{})[f.k.slice(2)]=v}else if(f.k.startsWith('x_')){(o.xcfg=o.xcfg||{})[f.k.slice(2)]=v}else o[f.k]=v}return o}
 function modal(html){const m=document.createElement('div');m.className='ov';m.innerHTML=`<div class="md">${html}</div>`;m.addEventListener('mousedown',e=>{if(e.target===m)m.remove()});document.body.appendChild(m);return m}
 function tabbedHTML(fields,vals,edit){
  if(!fields.some(f=>f.s))return fields.map(f=>fieldHTML(f,vals,edit)).join('');
@@ -8369,20 +8641,32 @@ function tabbedHTML(fields,vals,edit){
  return `<div class="tabs">${bar}</div>`+G.map((g,i)=>`<div class="tp" data-t="${i}" ${i?'hidden':''}>${g.fs.map(f=>fieldHTML(f,vals,edit)).join('')}</div>`).join('')}
 function showTab(m,i){m.querySelectorAll('.tb').forEach(b=>b.classList.toggle('on',b.dataset.t==i));m.querySelectorAll('.tp').forEach(p=>p.hidden=p.dataset.t!=i)}
 function formModal(title,fields,vals,edit,onSave){
- const m=modal(`<h2>${title}</h2>${tabbedHTML(fields,vals,edit)}<div class="mfoot"><button class="s" id="mc">انصراف</button><button class="p" id="ms">${ic('save')}ذخیره</button></div>`);
+ const m=modal(`<h2>${title}</h2>${vals.clone?'<p class="mut">نام و پورت جدید وارد کنید. کاربران، کلیدهای داخلی، هدرها و دستورات سفارشی کپی نمی‌شوند. آدرس‌ها و مسیر گواهی را بررسی کنید.</p>':''}${tabbedHTML(fields,vals,edit)}<div class="mfoot"><button class="s" id="mc">انصراف</button><button class="p" id="ms">${ic('save')}ذخیره</button></div>`);
  m.querySelector('#mc').onclick=()=>m.remove();
  m.querySelectorAll('.tb').forEach(b=>b.onclick=()=>showTab(m,b.dataset.t));
  const fixTab=()=>{const on=m.querySelector('.tb.on');if(on&&on.style.display==='none'){const f=[...m.querySelectorAll('.tb')].find(b=>b.style.display!=='none');if(f)showTab(m,f.dataset.t)}};
  const ps=m.querySelector('#f_proto');
  if(ps){const g=k=>m.querySelector('#f_'+k);const w={port:g('port')&&g('port').value,mtu:g('mtu')&&g('mtu').value};
-   const DM={wg:{name:g('name')&&g('name').value,port:w.port,mtu:w.mtu},l2tp:{name:'l2tp',mtu:'1400'},ovpn:{name:'ovpn',port:'1194',mtu:'0'},vless:{name:'vless',port:'443',x_security:'reality',x_flow:'xtls-rprx-vision'},ss:{name:'ss',port:'8388'},trojan:{name:'trojan',port:'443',x_security:'tls',x_flow:''}};let lastP=null;
+   const DM={wg:{name:g('name')&&g('name').value,port:w.port,mtu:w.mtu},l2tp:{name:'l2tp',mtu:'1400'},ovpn:{name:'ovpn',port:'1194',mtu:'0'},vless:{name:'vless',port:'443',x_security:'reality',x_flow:'xtls-rprx-vision'},ss:{name:'ss',port:'8388'},trojan:{name:'trojan',port:'443',x_security:'tls',x_flow:''}};let lastP=vals.clone?ps.value:null;
    const val=k=>{const e=g(k);return e?(e.type==='checkbox'?(e.checked?'1':'0'):e.value):''};
    const okW=w=>!w||w.split(',').every(c=>{const [k,vs]=c.split('=');return vs.split('|').includes(val(k))});
    const ap=()=>{if(!edit&&ps.value!==lastP){lastP=ps.value;const d=DM[ps.value]||{};for(const k of ['name','port','mtu','x_security','x_flow']){const e=g(k);if(e&&d[k]!=null&&(k!=='name'||/^(wg\\d*|l2tp|ovpn|vless|ss|trojan)$/.test(e.value)))e.value=d[k]}}
      m.querySelectorAll('[data-p],[data-w]').forEach(e=>e.style.display=((!e.dataset.p||e.dataset.p.split(' ').includes(ps.value))&&okW(e.dataset.w))?'':'none')};
    const ap2=()=>{ap();fixTab()};ps.onchange=ap2;m.addEventListener('change',ap2);ap2()}
  m.querySelector('#ms').onclick=async()=>{if(await onSave(collect(fields,edit)))m.remove()}}
-function newInb(pre={}){const d=S.defaults;formModal('اینباند جدید',INB,{...d,obf_ver:'3',proto:'wg',...Object.fromEntries(Object.entries(d.ovpn||{}).map(([k,v])=>['v_'+k,v])),...Object.fromEntries(Object.entries(d.xcfg||{}).map(([k,v])=>['x_'+k,v])),...pre},false,o=>act(()=>api('/inbounds','POST',o),'اینباند ساخته شد'))}
+function cloneInb(id){
+ const i=S.inbounds.find(x=>x.id===id);
+ if(!i||i.proto==='l2tp')return;
+ const data={clone:true,proto:i.proto,name:'',port:'',endpoint_port:0};
+ for(const k of ['node_id','remark','endpoint','dns','mtu','client_mtu','client_keepalive','client_allowed_ips','use_psk','exclude_sub','auto_rules','obf_enabled'])data[k]=i[k];
+ for(const [prefix,obj] of [['o_',i.obf],['v_',i.ovpn],['x_',i.xcfg]]){
+  for(const [k,v] of Object.entries(obj||{})){
+   if(!['extra_server','extra_client','extra_stream','reality_priv','reality_pub','short_ids','request_headers'].includes(k))data[prefix+k]=v
+  }
+ }
+ newInb(data)
+}
+function newInb(pre={}){const d=S.defaults;formModal(pre.clone?'ساخت مشابه':'اینباند جدید',INB,{...d,obf_ver:'3',proto:'wg',...Object.fromEntries(Object.entries(d.ovpn||{}).map(([k,v])=>['v_'+k,v])),...Object.fromEntries(Object.entries(d.xcfg||{}).map(([k,v])=>['x_'+k,v])),...pre},false,o=>act(()=>api('/inbounds','POST',o),'اینباند ساخته شد'))}
 function editInb(id){const i=S.inbounds.find(x=>x.id==id);formModal('ویرایش اینباند '+esc(i.name),INB,{...i,private_key:'',obf_ver:'3',...Object.fromEntries(Object.entries(i.obf||{}).map(([k,v])=>['o_'+k,v])),...Object.fromEntries(Object.entries(i.ovpn||{}).map(([k,v])=>['v_'+k,v])),...Object.fromEntries(Object.entries(i.xcfg||{}).map(([k,v])=>['x_'+k,v])),x_reality_priv:''},true,o=>act(()=>api('/inbounds/'+id,'PUT',o),'ذخیره شد'))}
 function delInb(id,n){if(confirm(`اینباند ${n} و اتصال همه کلاینت‌هایش حذف شود؟`))act(()=>api('/inbounds/'+id,'DELETE'),'حذف شد')}
 async function showConf(id){try{const r=await api('/inbounds/'+id+'/conf');const m=modal(`<h2>کانفیگ سرور</h2><pre class="cf">${esc(r.conf)}</pre><div class="mfoot"><button class="s" id="x">بستن</button></div>`);m.querySelector('#x').onclick=()=>m.remove()}catch(e){toast(e.message,1)}}
@@ -8459,22 +8743,33 @@ function bulkDialog(ids){
  const m=modal(`<h2>مدیریت ${fa(ids.length)} کاربر</h2><p class="mut listNames">${list.map(c=>esc(c.name)).join('، ')}</p>
  <div class="fg"><label>عملیات</label><select id="action13">
  <option value="renew">افزودن روز به اعتبار</option><option value="add">افزایش حجم (GB)</option><option value="set">تعیین سقف جدید (GB)</option>
- <option value="enable">فعال کردن</option><option value="disable">غیرفعال کردن</option></select></div>
+ <option value="enable">فعال کردن</option><option value="disable">غیرفعال کردن</option>
+ ${isA()?'':'<option value="attach">اتصال به اینباندها</option><option value="detach">جداسازی از اینباندها</option>'}</select></div>
  <div class="fg" id="qty13"><label>مقدار برای هر کاربر</label><input type="number" min="0.001" step="any" value="30" dir="ltr"></div>
+ <div id="targets14" hidden><div class="fg"><label>اینباندها</label>
+ ${isA()?'':S.inbounds.map(i=>`<label class="chk"><input type="checkbox" value="${i.id}" data-on="${+!!i.enabled}">${esc(i.name)} · ${esc(i.awg?'AWG':i.proto.toUpperCase())}${i.enabled?'':' (غیرفعال)'}</label>`).join('')||'اینباندی ثبت نشده'}</div></div>
  <p class="mut" id="hint13"></p>
  <div class="mfoot"><button class="s">انصراف</button><button class="p">بررسی و تأیید</button></div>`);
  const sel=m.querySelector('select'),inp=m.querySelector('input'),submit=m.querySelector('.p');
  const hints={renew:'تمدید از پایان اشتراک یا برای منقضی‌ها از امروز محاسبه می‌شود. کاربران بدون انقضا را انتخاب نکنید.',add:'این مقدار به سقف فعلی اضافه می‌شود. کاربران نامحدود را انتخاب نکنید.',set:'این مقدار جایگزین سقف قبلی، حتی برای کاربران نامحدود، می‌شود. مصرف صفر نمی‌شود.',enable:'کاربر باید اعتبار و حجم باقی‌مانده داشته باشد.',disable:'دسترسی کاربران انتخاب‌شده قطع خواهد شد.'};
- sel.onchange=()=>{m.querySelector('#qty13').hidden=['enable','disable'].includes(sel.value);m.querySelector('#hint13').textContent=hints[sel.value];inp.value=sel.value==='renew'?30:''};
+ const targets=m.querySelector('#targets14');
+ hints.attach='کاربران به اینباندهای فعال انتخاب‌شده اضافه می‌شوند. اتصال‌های قبلی تغییری نمی‌کنند.';
+ hints.detach='اتصال و کلید مختص آن حذف می‌شود. هر کاربر باید حداقل یک اینباند فعال دیگر داشته باشد.';
+ sel.onchange=()=>{targets.hidden=!['attach','detach'].includes(sel.value);
+ targets.querySelectorAll('input').forEach(e=>{e.checked=false;e.disabled=sel.value==='attach'&&e.dataset.on==='0'});
+ m.querySelector('#qty13').hidden=!['renew','add','set'].includes(sel.value);m.querySelector('#hint13').textContent=hints[sel.value];inp.value=sel.value==='renew'?30:''};
  sel.onchange();
  m.querySelector('.s').onclick=()=>m.remove();
  submit.onclick=async()=>{
   const action=sel.value,amount=inp.value,needs=['renew','add','set'].includes(action);
   if(needs&&!(+amount>0))return toast('مقدار مثبت وارد کنید',1);
-  if(!confirm(sel.selectedOptions[0].text+' '+(needs?amount:'')+' برای '+fa(ids.length)+' کاربر اعمال شود؟'))return;
+  const picked=Array.from(targets.querySelectorAll('input:checked'));
+  if(!targets.hidden&&!picked.length)return toast('اینباند را انتخاب کنید',1);
+  const inbound_ids=picked.map(e=>+e.value);
+  if(!confirm(sel.selectedOptions[0].text+' '+(needs?amount:picked.map(e=>e.parentElement.textContent).join('، '))+' برای '+fa(ids.length)+' کاربر اعمال شود؟'))return;
   submit.disabled=true;
   try{
-   const r=await api('/clients/bulk','POST',{action,ids,amount});
+   const r=await api('/clients/bulk','POST',{action,ids,amount,inbound_ids});
    chosen.clear();selecting=false;m.remove();toast(r.warn||'تغییرات ذخیره شد',!!r.warn);await load()
   }catch(e){toast(e.message,1)}finally{submit.disabled=false}
  }
@@ -8540,7 +8835,9 @@ function editCli(id){cliModal('ویرایش کلاینت',S.clients.find(x=>x.id
 function delCli(id,n){if(confirm(`کلاینت ${n} حذف شود؟`))act(()=>api('/clients/'+id,'DELETE'),'حذف شد')}
 function subModal(id){const c=S.clients.find(x=>x.id==id);const u=c.sub_url;
  const m=modal(`<h2>اشتراک ${esc(c.name)}</h2><div class="fg"><label>لینک ساب (Hiddify / v2rayN / NekoBox / sing-box)</label><input readonly value="${esc(u)}" onclick="this.select()"></div>
- ${c.custom_sub_url?`<div class="fg"><label>ساب کاستوم (کانفیگ کامل JSON — v2rayNG)</label><input readonly value="${esc(c.custom_sub_url)}" onclick="this.select()"><button class="s" style="margin-top:6px" onclick="copy('${esc(c.custom_sub_url)}')">کپی لینک ساب کاستوم</button></div>`:''}
+ ${c.custom_sub_url?`<div class="fg"><label>ساب کاستوم (کانفیگ کامل JSON — v2rayNG)</label><input readonly value="${esc(c.custom_sub_url)}" onclick="this.select()"><button class="s" style="margin-top:6px" onclick="copy('${esc(c.custom_sub_url)}')">کپی ساب سازگار با نسخه‌های قدیمی</button>
+ <button class="s" style="margin-top:6px" onclick="copy('${esc(c.custom_sub_flat_url)}')">کپی ساب Xray جدید (Flat)</button>
+ <small>برای هسته‌های جدید از Flat استفاده کنید. اعتبارسنجی گواهی در این خروجی فعال است.</small></div>`:''}
  ${S.server.qr?`<img class="qr" src="/sub/${c.token}/link.svg" alt="QR">`:'<div class="mut">برای QR دستور pip install qrcode را اجرا کنید.</div>'}
  <div class="acts"><button class="s" id="b1">کپی لینک</button><button class="s" onclick="window.open('${esc(u)}?format=html')">صفحه اشتراک</button>
  <button class="s" onclick="window.open('${esc(u)}?format=conf')">همه کانفیگ‌ها (.conf)</button><button class="s" onclick="window.open('${esc(u)}?format=raw')">لینک‌های wireguard://</button></div>

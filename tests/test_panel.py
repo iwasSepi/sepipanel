@@ -317,3 +317,186 @@ class PanelTests(unittest.TestCase):
             self.assertEqual(data["source"], "release")
             self.assertEqual(data["latest"], "1.0.0")
             self.assertFalse(data["available"])
+
+    def xray_fixture(self, proto, port, **options):
+        p = self.p
+        obj = p.parse_inbound(dict(name="fixture"+str(port), port=port, proto=proto,
+                                   endpoint="test.example", xcfg=options))
+        cols = p.IB_COLS
+        iid = p.x("INSERT INTO inbounds("+",".join(cols)+") VALUES("+",".join("?"*len(cols))+")",
+                  tuple(obj[k] for k in cols))
+        return p.q("SELECT * FROM inbounds WHERE id=?", (iid,), True)
+
+    def test_xray_fallbacks_and_pins(self):
+        p = self.p
+        rules = [dict(name="one.example", path="/app", alpn="http/1.1", xver=1, dest="8000"),
+                 dict(name="two.example", dest="[::1]:9000")]
+        ib = self.xray_fixture("trojan", 25101, security="tls", tls_mode="self", max_ver="1.3",
+                               resume_tls=1, fallback_rules=rules, fallback_dest="8080", custom_sub=1)
+        cid = p.x("INSERT INTO clients (name,token) VALUES('tls','tls-test')")
+        p.add_or_update_link(cid, ib, {})
+        inbound = p.xray_build(ib)["inbounds"][1]
+        self.assertEqual([r["dest"] for r in inbound["settings"]["fallbacks"]], [8000, "[::1]:9000", 8080])
+        tls = inbound["streamSettings"]["tlsSettings"]
+        self.assertEqual(tls["maxVersion"], "1.3")
+        self.assertTrue(tls["enableSessionResumption"])
+        cl = p.app.test_client()
+        path = "/sub/tls-test/custom"
+        classic = cl.get(path).get_json()[0]["outbounds"][0]
+        flat = cl.get(path+"?format=flat").get_json()[0]["outbounds"][0]
+        self.assertEqual(classic["settings"]["servers"][0], flat["settings"])
+        self.assertEqual(flat["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"], p.pki_of(ib)["tls_pcs"])
+        self.assertNotIn("allowInsecure", flat["streamSettings"]["tlsSettings"])
+        p.x("UPDATE clients SET enabled=0 WHERE id=?", (cid,))
+        self.assertEqual(cl.get(path+"?format=flat").status_code, 403)
+
+    def test_xray_transport_links_and_subscriptions(self):
+        import json
+        from urllib.parse import urlsplit, parse_qs
+        p = self.p
+        cid = p.x("INSERT INTO clients(name,token) VALUES('sample','custom-test')")
+        for n, transport in enumerate(("ws", "httpupgrade", "xhttp")):
+            ib = self.xray_fixture("vless", 25110+n, security="none", transport=transport,
+                                   host="demo.example", request_headers="X-Test: hello: world",
+                                   scMaxBufferedPosts=10, scMinPostsIntervalMs=25, heartbeatPeriod=15,
+                                   custom_sub=int(transport!="xhttp"))
+            p.add_or_update_link(cid, ib, {})
+            opts = p.xray_build(ib)["inbounds"][1]["streamSettings"][transport+"Settings"]
+            self.assertEqual(opts["headers"], {"X-Test": "hello: world"})
+            self.assertEqual(opts["host"], "demo.example")
+            if transport == "xhttp":
+                self.assertEqual(opts["scMaxBufferedPosts"], 10)
+        cl = p.app.test_client()
+        raw = cl.get("/sub/custom-test?format=raw").get_data(as_text=True)
+        self.assertEqual(raw.count("vless://"), 1)
+        extra = json.loads(parse_qs(urlsplit(raw).query)["extra"][0])
+        self.assertEqual(extra["scMinPostsIntervalMs"], 25)
+        self.assertNotIn("scMaxBufferedPosts", extra)
+        sub = cl.get("/sub/custom-test/custom?format=flat").get_json()
+        self.assertEqual(len(sub), 2)
+        ws = sub[0]["outbounds"][0]
+        self.assertIn("id", ws["settings"])
+        self.assertEqual(ws["streamSettings"]["wsSettings"]["heartbeatPeriod"], 15)
+        self.assertEqual(sub[1]["outbounds"][0]["streamSettings"]["httpupgradeSettings"]["headers"], extra["headers"])
+
+    def test_ss_sniff_and_socket(self):
+        p = self.p
+        ib = self.xray_fixture("ss", 25125, sniff_quic=0, metadata_only=1, sniff_ips="10.1.1.1/8, ::1",
+                               sniff_domains="domain:example.org", tcpKeepAliveIdle=20, tcpUserTimeout=4000, tfo=1)
+        inbound = p.xray_build(ib)["inbounds"][1]
+        self.assertEqual(inbound["streamSettings"]["sockopt"],
+                         dict(tcpKeepAliveIdle=20, tcpUserTimeout=4000, tcpFastOpen=True))
+        self.assertEqual(inbound["sniffing"], dict(enabled=True, routeOnly=False, metadataOnly=True,
+                         destOverride=["http","tls"], ipsExcluded=["10.0.0.0/8","::1/128"],
+                         domainsExcluded=["domain:example.org"]))
+        old = dict(ib, xcfg='{"security":"none","transport":"tcp","flow":""}')
+        original = p.xray_build(old)["inbounds"][1]
+        self.assertNotIn("streamSettings", original)
+        self.assertEqual(original["sniffing"]["destOverride"], ["http", "tls", "quic"])
+
+    def test_xray_validation(self):
+        p = self.p
+        for bad in [dict(security="tls", tls_mode="self", fallback_rules=[dict(path="/x", dest=70000)]),
+                    dict(security="tls", tls_mode="self", min_ver="1.3", max_ver="1.2"),
+                    dict(security="tls", tls_mode="self", fallback_rules=[dict(path="/x", dest=80)]*2),
+                    dict(tcpUserTimeout="3.5"), dict(v6only=True), dict(sniff_ips="invalid"),
+                    dict(transport="ws", request_headers="Host: invalid"),
+                    dict(transport="xhttp", request_headers="X-Token: value\rInjected: bad")]:
+            with self.subTest(bad=bad), self.assertRaises(p.Err):
+                p.parse_inbound(dict(name="invalid", port=25135, proto="vless",
+                                     xcfg={"security":"none", **bad}))
+
+    def test_membership_atomic_and_idempotent(self):
+        p = self.p
+        ids = [p.x("INSERT INTO clients(name,token,enabled) VALUES(?,?,?)", ("member", "bulk14"+str(n), n))
+               for n in (0,1)]
+        iid = self.xray_fixture("ss", 25141)["id"]
+        wg = p.x("INSERT INTO inbounds(name,port,address4,use_psk) VALUES('small',25142,'10.33.0.1/30',0)")
+        cl = self.session_client()
+        def send(action, targets, client=cl):
+            return client.post("/private-test/api/clients/bulk", headers={"X-Requested-With":"sepipanel"},
+                               json=dict(action=action, ids=ids, inbound_ids=targets))
+        with patch.object(p,"apply_inbound", return_value="") as apply:
+            self.assertEqual(send("attach",[iid,wg]).status_code, 400)
+            self.assertFalse(p.client_inbounds(ids[0]))
+            apply.assert_not_called()
+            p.x("UPDATE inbounds SET address4='10.33.0.1/24' WHERE id=?", (wg,))
+            self.assertEqual(send("attach",[iid,wg]).status_code, 200)
+            self.assertEqual(apply.call_count, 2)
+            before = [tuple(r) for r in p.q("SELECT * FROM client_inbound WHERE inbound_id IN (?,?) ORDER BY client_id,inbound_id",(wg,iid))]
+            self.assertEqual(len(before), 4)
+            self.assertEqual(send("attach",[iid,wg]).status_code, 200)
+            self.assertEqual(send("detach",[iid,wg]).status_code, 400)
+            self.assertEqual(apply.call_count, 2)
+            self.assertEqual(before, [tuple(r) for r in p.q("SELECT * FROM client_inbound WHERE inbound_id IN (?,?) ORDER BY client_id,inbound_id",(wg,iid))])
+            self.assertEqual(send("detach",[wg]).status_code, 200)
+            self.assertEqual(p.client_inbounds(ids[0]), {iid})
+            self.assertEqual(p.q("SELECT enabled FROM clients WHERE id=?", (ids[0],), True)[0], 0)
+            aid = p.x("INSERT INTO admins(username,pass_hash,ver) VALUES('seller14','unused','A')")
+            self.assertEqual(send("attach",[wg],self.session_client(aid)).status_code, 403)
+            self.assertEqual(send("attach",[True]).status_code, 400)
+            self.assertEqual(apply.call_count, 3)
+
+    def test_bulk_openvpn_and_l2tp(self):
+        import json
+        p = self.p
+        cid = p.x("INSERT INTO clients(name,token) VALUES('test14','devices14')")
+        ov = p.x("INSERT INTO inbounds(name,port,address4,proto,pki) VALUES('vpn14',25151,'10.42.0.1/24','ovpn',?)",
+                 (json.dumps(p.ovpn_make_pki('demo','ec')),))
+        l2 = p.x("INSERT INTO inbounds(name,port,address4,proto) VALUES('l214',1701,'10.41.0.1/24','l2tp')")
+        def send():
+            return self.session_client().post("/private-test/api/clients/bulk",
+                headers={"X-Requested-With":"sepipanel"}, json=dict(action="attach", ids=[cid], inbound_ids=[ov,l2]))
+        sign = p.ovpn_sign
+        def rotated(*args):
+            self.assertFalse(p._db.in_transaction)
+            p.x("UPDATE inbounds SET pki=pki||' ' WHERE id=?", (ov,))
+            return sign(*args)
+        with patch.object(p, "apply_inbound", return_value="") as apply:
+            with patch.object(p,"ovpn_sign",side_effect=rotated):
+                self.assertEqual(send().status_code,400)
+                self.assertEqual(p.client_inbounds(cid),set())
+                apply.assert_not_called()
+            self.assertEqual(send().status_code,200)
+            self.assertEqual(apply.call_count,2)
+            self.assertTrue(p.q("SELECT l2tp_pass FROM client_inbound WHERE inbound_id=?",(l2,),True)[0])
+            self.assertIn("CERTIFICATE",p.q("SELECT ovpn_crt FROM client_inbound WHERE inbound_id=?",(ov,),True)[0])
+
+
+    def test_modern_xray_configs(self):
+        """Opt in with XRAY_TEST_BIN=/path/to/xray. Parse only, never start a proxy."""
+        import json
+        import os
+        exe = os.environ.get("XRAY_TEST_BIN")
+        if not exe:
+            self.skipTest("Set XRAY_TEST_BIN to validate against a recent Xray core")
+        p = self.p
+        cases = [(proto, t) for proto in ("vless", "trojan")
+                 for t in ("tcp", "ws", "xhttp", "httpupgrade", "grpc", "kcp", "reality")]
+        cases += [("ss", method) for method in p.SS_METHODS]
+        cid = p.x("INSERT INTO clients(name,token) VALUES('example','core-test')")
+        client = p.q("SELECT * FROM clients WHERE id=?", (cid,), True)
+        output = self.folder / "validate.json"
+        for n, (proto, mode) in enumerate(cases):
+            opts = dict(transport="tcp" if mode=="reality" else mode, tls_mode="self", sni="test.example",
+                        host="test.example", security="reality" if mode=="reality" else "none" if mode=="kcp" else "tls",
+                        max_ver="1.3", resume_tls=True, listen="::", v6only=True, tcpUserTimeout=5000,
+                        tcpMptcp=True, tcpMaxSeg=1400, tcpKeepAliveInterval=15, tcpKeepAliveIdle=60,
+                        request_headers="X-Example: good", heartbeatPeriod=10, scMaxEachPostBytes=1000000,
+                        scMinPostsIntervalMs=30, scMaxBufferedPosts=20, serverMaxHeaderBytes=65536,
+                        sniff_quic=0, sniff_domains="domain:example.org", sniff_ips="10.0.0.0/8,::1")
+            if mode=="tcp":
+                opts.update(fallback_dest="8080", fallback_rules=[dict(path="/app", dest=8081, xver=1)])
+            if proto=="ss":
+                opts["ss_method"] = mode
+            ib = self.xray_fixture(proto, 25200+n, **opts)
+            p.add_or_update_link(cid, ib, {})
+            ci = p.q("SELECT * FROM client_inbound WHERE inbound_id=?", (ib["id"],), True)
+            with p.app.test_request_context("/"):
+                configs = (p.xray_build(ib), p.vless_client_config(client, ci, ib, modern=True))
+            for side, cfg in zip(("server", "client"), configs):
+                with self.subTest(proto=proto, mode=mode, side=side):
+                    output.write_text(json.dumps(cfg))
+                    result = subprocess.run([exe, "run", "-test", "-c", str(output)],
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
