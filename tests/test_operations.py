@@ -1013,3 +1013,60 @@ systemctl(){ echo "$1" >> calls; if [ "$1" = is-active ] && [ "$FAIL" = 1 ]; the
                                headers={"X-Requested-With":"sepipanel"},environ_overrides={"REMOTE_ADDR":"192.0.2.1"})
         self.assertEqual(response.status_code,400)
         self.assertIn("HTTPS",response.get_json()["error"])
+
+    def test_arvan_dns_no_overwrite_or_token_echo(self):
+        p = self.p
+        data = dict(key="Apikey mock-key-only", action="create", host="a.example.org",
+                    confirm="a.example.org", zone="example.org", ip="8.8.8.8")
+        rows = {"data":[dict(type="a", name="a", cloud=True, value=[{"ip":"8.8.8.8"}])]}
+        with patch.object(p,"_arvan_request",return_value=rows) as api:
+            self.assertEqual(self.api("arvan/dns",data).status_code,400)
+            self.assertEqual(api.call_count,1)
+        with patch.object(p,"_arvan_request",side_effect=[{"data":[]},{},rows]) as api:
+            resp=self.api("arvan/dns",data)
+            self.assertTrue(resp.get_json()["verified"])
+            self.assertNotIn(b"mock-key",resp.data)
+            self.assertEqual(api.call_args_list[1][0][2]["name"],"a")
+        with patch.object(p,"_arvan_request") as api:
+            data["ip"]="127.0.0.1"
+            self.assertEqual(self.api("arvan/dns",data).status_code,400)
+            api.assert_not_called()
+
+    def test_arvan_no_local_probes(self):
+        p=self.p
+        with patch.object(p.socket,"getaddrinfo",return_value=[(2,1,6,"",("127.0.0.1",443))]), \
+                patch.object(p.socket,"create_connection") as connect:
+            with self.assertRaises(p.Err):
+                p._arvan_probe("bad.example.org",dict(transport="ws"))
+            connect.assert_not_called()
+        self.assertEqual(self.api("arvan/check/1",dict(host="test.example.org")).status_code,400)
+
+    def test_arvan_websocket_verifies_challenge(self):
+        p=self.p
+        with patch.object(p.socket,"getaddrinfo",return_value=[(2,1,6,"",("8.8.8.8",443))]), \
+                patch.object(p.socket,"create_connection"), patch.object(p.ssl,"create_default_context") as ctx, \
+                patch.object(p.secrets,"token_bytes",return_value=b"the sample nonce"):
+            sock=ctx.return_value.wrap_socket.return_value.__enter__.return_value
+            sock.recv.return_value=(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                                    b"Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+            o=dict(transport="ws",path="/connect")
+            self.assertEqual(p._arvan_probe("a.example.org",o)["stage"],"upgraded")
+            sock.recv.return_value=b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
+            self.assertEqual(p._arvan_probe("a.example.org",o)["stage"],"WebSocket")
+
+    def test_arvan_dns_limits(self):
+        p = self.p
+        data = dict(key="sample-key",action="zones")
+        with patch.object(p,"_arvan_request",side_effect=[
+                dict(meta=dict(last_page=2),data=[dict(domain="example.org")]),
+                dict(meta=dict(last_page=2),data=[dict(domain="example.net")])]) as upstream:
+            self.assertEqual(self.api("arvan/dns",data).get_json()["zones"],["example.org","example.net"])
+            self.assertEqual(upstream.call_count,2)
+            remote=self.web.post("/ops/api/arvan/dns",json=data,headers={"X-Requested-With":"sepipanel"},
+                                 environ_overrides={"REMOTE_ADDR":"192.0.2.1"})
+            self.assertEqual(remote.status_code,400)
+            self.assertEqual(upstream.call_count,2)
+            with self.web.session_transaction() as sess:
+                sess.clear()
+            self.assertEqual(self.api("arvan/dns",data).status_code,401)
+            self.assertEqual(upstream.call_count,2)

@@ -42,7 +42,7 @@ AWG_DIR        = "/etc/amnezia/amneziawg"   # اینباندهای AmneziaWG
 DB_PATH        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sepipanel.db")
 STATS_INTERVAL = 15                      # ثانیه
 PUBLIC_URL     = ""                      # مثلا https://panel.example.com ؛ خالی = خودکار
-PANEL_VERSION  = "1.8.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
+PANEL_VERSION  = "1.9.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
 DEFAULT_REPO   = "iwasSepi/sepipanel"
 # ==========================================================================
 
@@ -1371,6 +1371,13 @@ STATE_FA = {"active": "فعال", "expired": "منقضی", "limit": "حجم تم
 
 
 def link_remark(c, ci, ib):
+    label = _link_remark(c, ci, ib)
+    if isinstance(ib, dict) and ib.get("_arvan_domain"):
+        return label+" · "+ib["_arvan_domain"]
+    return label
+
+
+def _link_remark(c, ci, ib):
     """نام داینامیک هر کانفیگ در اپ کلاینت (مثلاً «🟢 آلمان | 12.3 GB | 20 روز»)؛ قالبش از تنظیمات است. قالب خالی = نام ساده"""
     plain = f"{c['name']}-{ib['name']}"
     tpl = getattr(g, "list_remark", None) if g else None
@@ -1675,7 +1682,7 @@ SNIFF_TYPES = ("http", "tls", "quic")
 XRAY_DEFAULT.update(dict.fromkeys((*SOCKET_FIELDS, *XHTTP_FIELDS, "heartbeatPeriod",
                                    "tcpMptcp", "v6only", "metadata_only", "resume_tls"), 0))
 XRAY_DEFAULT.update({"sniff_" + k: 1 for k in SNIFF_TYPES})
-XRAY_DEFAULT.update(max_ver="", sniff_ips="", sniff_domains="", request_headers="", fallback_rules=[])
+XRAY_DEFAULT.update(max_ver="", arvan_hosts="", sniff_ips="", sniff_domains="", request_headers="", fallback_rules=[])
 
 
 def _fallback_port(dest):
@@ -1977,6 +1984,27 @@ def parse_vless(d, cur=None, proto="vless"):
     ep = str(d.get("endpoint", "") or "").strip()
     if ep and not re.fullmatch(r"[A-Za-z0-9.\-:\[\]_]+", ep):
         raise Err("آدرس Endpoint نامعتبر است")
+    hosts = arvan_hosts(strv("arvan_hosts"))
+    if hosts:
+        if sec != "tls" or t not in ("ws", "xhttp", "httpupgrade", "grpc"):
+            raise Err("برای CDN از TLS با WS، XHTTP، HTTPUpgrade یا gRPC استفاده کنید")
+        if o["tls_mode"] == "self" or o["allow_insecure"] or ex:
+            raise Err("گواهی معتبر پنل یا فایل TLS لازم است؛ حالت ناامن و stream اضافی را خاموش کنید")
+        if o["host"] or o["authority"] or o["sni"]:
+            raise Err("در حالت آروان Host و Authority و SNI را خالی بگذارید؛ برای هر دامنه خودکار ساخته می‌شوند")
+        if t == "grpc" and not o["service_name"]:
+            raise Err("نام سرویس gRPC لازم است")
+        if t != "grpc" and not re.fullmatch(r"/[A-Za-z0-9._~/-]*", o["path"]):
+            raise Err("برای CDN مسیر ساده بدون فاصله و پارامتر انتخاب کنید")
+        if not nid or o["tls_mode"] == "panel":
+            cert, key = ((setting("tls_cert"), setting("tls_key")) if o["tls_mode"] == "panel"
+                         else (o["tls_cert"], o["tls_key"]))
+            try:
+                ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password="")
+            except (OSError, ValueError):
+                raise Err("فایل گواهی و کلید TLS مبدأ خوانا یا منطبق نیستند") from None
+        o["arvan_hosts"] = ",".join(hosts)
+        o["alpn"] = arvan_alpn(t)
     return dict(proto=proto, psk="", obf="", ovpn="", pki=json.dumps(pki), xcfg=json.dumps(o, ensure_ascii=False),
                 exclude_sub=1 if d.get("exclude_sub") else 0, name=name, remark=oneline(d.get("remark"))[:100],
                 port=port, private_key="", public_key="", address4="0.0.0.0/32", address6="", endpoint=ep,
@@ -2975,7 +3003,39 @@ def ss_link(c, ci, ib):
     return f"ss://{ui}@{host}:{ib['endpoint_port'] or ib['port']}#" + quote(link_remark(c, ci, ib))
 
 
+def arvan_domain(raw):
+    name = str(raw).strip().lower().rstrip(".")
+    if len(name) > 253 or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", name):
+        raise Err("نام دامنه معتبر نیست؛ فقط نام کامل بدون پورت و https وارد کنید")
+    return name
+
+
+def arvan_hosts(raw):
+    names = list(dict.fromkeys(arvan_domain(v) for v in re.split(r"[\s,،]+", raw) if v))
+    if len(names) > 8:
+        raise Err("حداکثر ۸ دامنه برای هر اینباند مجاز است")
+    return names
+
+
+def arvan_alpn(t):
+    return "http/1.1" if t in ("ws", "httpupgrade") else "h2" if t == "grpc" else "h2,http/1.1"
+
+
+def arvan_client(ib, domain=None):
+    if ib["proto"] not in ("vless", "trojan") or (isinstance(ib, dict) and ib.get("_arvan_domain")):
+        return ib
+    o = xcfg_of(ib)
+    if not o["arvan_hosts"]:
+        return ib
+    host = domain or o["arvan_hosts"].split(",")[0]
+    o["sni"] = host
+    o["authority" if o["transport"] == "grpc" else "host"] = host
+    return dict(ib, endpoint=host, endpoint_port=443, xcfg=json.dumps(o), _arvan_domain=host)
+
+
+
 def vless_link(c, ci, ib):
+    ib = arvan_client(ib)
     if is_ss(ib):
         return ss_link(c, ci, ib)
     o = xcfg_of(ib)
@@ -3035,6 +3095,7 @@ def is_custom_sub(ib):
 
 def vless_client_config(c, ci, ib, modern=False):
     """کانفیگ کامل Xray (مثل «Custom config» در v2rayNG) برای یک کلاینت"""
+    ib = arvan_client(ib)
     o = xcfg_of(ib)
     t, sec = o["transport"], o["security"]
     host = ep_host(ib).strip("[]")
@@ -7401,6 +7462,186 @@ def _tor_cc(cc):
     return cc
 
 
+_ARVAN_WRITE = threading.Lock()
+_ARVAN_PROBES = threading.BoundedSemaphore(4)
+
+
+def _arvan_request(token, path, payload=None):
+    # Fixed authority, no environment proxy, credentials on this request only. Never follow redirects.
+    conn = http.client.HTTPSConnection("napi.arvancloud.ir", timeout=12)
+    try:
+        conn.request("POST" if payload else "GET", "/cdn/4.0/domains"+path,
+                     body=json.dumps(payload) if payload else None,
+                     headers={"Authorization": "Apikey "+token, "Accept": "application/json",
+                              "Content-Type": "application/json"})
+        res = conn.getresponse()
+        if not 200 <= res.status < 300:
+            raise Err("پاسخ API آروان: HTTP "+str(res.status)+"؛ دسترسی و تنظیمات را بررسی کنید")
+        if payload:
+            return {}
+        data = json.loads(res.read(2**21))
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            raise ValueError
+        return data
+    except (http.client.HTTPException, OSError, ValueError):
+        raise Err("پاسخ معتبر از آروان دریافت نشد؛ قبل از تلاش دوباره وضعیت رکورد را بخوانید") from None
+    finally:
+        conn.close()
+
+
+def _arvan_pages(token, path):
+    rows = []
+    for page in range(1, 21):
+        data = _arvan_request(token, path+"?per_page=50&page="+str(page))
+        rows.extend(item for item in data["data"] if isinstance(item, dict))
+        meta = data.get("meta") or {}
+        links = data.get("links") or {}
+        if not isinstance(meta, dict) or not isinstance(links, dict):
+            raise Err("پاسخ صفحه‌بندی آروان نامعتبر است")
+        last = meta.get("last_page")
+        if last is not None and str(last).isdigit():
+            if page >= int(last):
+                return rows
+        elif not links.get("next") and ("next" in links or len(data["data"]) < 50):
+            return rows
+    raise Err("فهرست کامل دریافت نشد؛ تغییری اعمال نشد")
+
+
+def _arvan_public(addr):
+    try:
+        ip = ipaddress.ip_address(addr)
+        return ip.version == 4 and ip.is_global and not ip.is_multicast and not ip.is_reserved
+    except ValueError:
+        return False
+
+
+def _arvan_records(token, zone):
+    records = []
+    for x_ in _arvan_pages(token, "/"+zone+"/dns-records"):
+        kind = str(x_.get("type", "")).upper()
+        name = str(x_.get("name", "")).lower().rstrip(".")
+        full = zone if name in ("", "@", zone) else name if name.endswith("."+zone) else name+"."+zone
+        values = x_.get("value", [])
+        addresses = []
+        if kind in ("A", "AAAA"):
+            for v in values if isinstance(values, list) else [values]:
+                addr = str(v.get("ip", "") if isinstance(v, dict) else v)
+                try:
+                    addresses.append(str(ipaddress.ip_address(addr)))
+                except ValueError:
+                    pass
+        records.append(dict(name=full, type=kind, cloud=x_.get("cloud") in (True, 1, "1"),
+                            addresses=addresses, ttl=str(x_.get("ttl", ""))[:10]))
+    return records
+
+
+@app.post("/api/arvan/dns")
+@auth
+def arvan_dns():
+    if not request.is_secure and (request.remote_addr not in ("127.0.0.1", "::1")
+                                  or urlsplit(request.host_url).hostname not in ("localhost", "127.0.0.1", "::1")):
+        raise Err("برای ارسال کلید از HTTPS یا تونل localhost استفاده کنید")
+    d = body()
+    token = re.sub(r"(?i)^apikey +", "", str(d.get("key") or "").strip())
+    if not re.fullmatch(r"[!-~]{8,512}", token):
+        raise Err("کلید API معتبر وارد کنید")
+    action = d.get("action")
+    if action == "zones":
+        return jsonify(zones=[str(r["domain"]) for r in _arvan_pages(token, "") if r.get("domain")])
+    zone = arvan_domain(d.get("zone"))
+    if action == "records":
+        return jsonify(records=_arvan_records(token, zone))
+    if action != "create":
+        raise Err("عملیات نامعتبر")
+    host = arvan_domain(d.get("host"))
+    addr = str(d.get("ip", "")).strip()
+    if not host.endswith("."+zone) or not _arvan_public(addr) or d.get("confirm") != host:
+        raise Err("زیردامنه، تأیید نام و IPv4 عمومی مبدأ لازم است")
+    with _ARVAN_WRITE:
+        if any(row["name"] == host for row in _arvan_records(token, zone)):
+            raise Err("این نام قبلاً رکورد دارد؛ تغییری اعمال نشد")
+        _arvan_request(token, "/"+zone+"/dns-records", dict(type="A", name=host[:-len(zone)-1],
+                       ttl=120, cloud=True, value=[{"ip": addr}]))
+        try:
+            verified = any(r["type"] == "A" and r["name"] == host and r["cloud"] and addr in r["addresses"]
+                           for r in _arvan_records(token, zone))
+        except Err:
+            verified = False
+        return jsonify(accepted=True, verified=verified)
+
+
+def _arvan_probe(host, o):
+    start = time.monotonic()
+    report = dict(dns=False, tls=False, stage="DNS", transport=o["transport"])
+    try:
+        addresses = list(dict.fromkeys(r[4][0] for r in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)))
+        if not addresses or not all(_arvan_public(a) for a in addresses):
+            raise Err("فقط IPv4 عمومی قابل آزمایش است")
+        report.update(dns=True, stage="TCP", ip=addresses[0])
+        ctx = ssl.create_default_context()
+        ctx.set_alpn_protocols(arvan_alpn(o["transport"]).split(","))
+        # Connect only to the checked numeric address, keep the configured TLS name.
+        with socket.create_connection((addresses[0], 443), timeout=5) as raw:
+            report["stage"] = "TLS"
+            with ctx.wrap_socket(raw, server_hostname=host) as sock:
+                cert = sock.getpeercert()
+                alpn = sock.selected_alpn_protocol() or ""
+                report.update(tls=True, alpn=alpn, expires=cert.get("notAfter", ""), stage="edge")
+                if o["transport"] != "ws":
+                    if o["transport"] == "grpc" and alpn != "h2":
+                        report["stage"] = "ALPN"
+                    return report
+                path = o["path"]
+                if not re.fullmatch(r"/[A-Za-z0-9._~/-]*", path):
+                    raise Err("مسیر نامعتبر است")
+                report["stage"] = "WebSocket"
+                key = base64.b64encode(secrets.token_bytes(16)).decode()
+                sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\n"
+                              f"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n").encode())
+                buf = b""
+                while b"\r\n\r\n" not in buf and len(buf) < 16384:
+                    sock.settimeout(max(.1, 12-(time.monotonic()-start)))
+                    if time.monotonic()-start > 12:
+                        raise TimeoutError
+                    chunk = sock.recv(2048)
+                    if not chunk:
+                        break
+                    buf += chunk
+                head = buf.partition(b"\r\n\r\n")[0].decode("latin1").split("\r\n")
+                headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:])}
+                match = re.match(r"HTTP/1\.[01] (\d{3})\b", head[0])
+                report["status"] = int(match[1]) if match else 0
+                expected = base64.b64encode(hashlib.sha1((key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                if (report["status"] == 101 and b"\r\n\r\n" in buf and headers.get("sec-websocket-accept") == expected
+                        and headers.get("upgrade", "").lower() == "websocket"
+                        and "upgrade" in _comma(headers.get("connection", "").lower())):
+                    report["stage"] = "upgraded"
+    except ssl.SSLCertVerificationError:
+        report["stage"] = "certificate"
+    except OSError:
+        pass
+    finally:
+        report["ms"] = round((time.monotonic()-start)*1000)
+    return report
+
+
+@app.post("/api/arvan/check/<int:iid>")
+@auth
+def arvan_check(iid):
+    ib = q("SELECT * FROM inbounds WHERE id=? AND proto IN ('vless','trojan')", (iid,), True)
+    host = arvan_domain(body().get("host"))
+    o = xcfg_of(ib) if ib else {}
+    if host not in o.get("arvan_hosts", "").split(","):
+        raise Err("دامنه روی این اینباند ثبت نشده است")
+    if not _ARVAN_PROBES.acquire(False):
+        raise Err("تست‌های قبلی هنوز در حال اجرا هستند")
+    try:
+        return jsonify(_arvan_probe(host, o))
+    finally:
+        _ARVAN_PROBES.release()
+
+
+
 WARP_PORT = 40000
 
 
@@ -8945,7 +9186,12 @@ def sub_data(token):
     for ci in rows:
         ib = q("SELECT * FROM inbounds WHERE id=? AND enabled=1 AND exclude_sub=0", (ci["ibid"],), True)
         if ib:
-            out.append((ci, ib))
+            domains = xcfg_of(ib).get("arvan_hosts") if ib["proto"] in ("vless", "trojan") else ""
+            if domains:
+                for domain in domains.split(","):
+                    out.append((ci, arvan_client(ib, domain)))
+            else:
+                out.append((ci, ib))
     return c, out
 
 
@@ -10163,12 +10409,13 @@ const STL={active:['فعال','ok'],disabled:['غیرفعال',''],expired:['م�
 UI.group17='<path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M8 12h8M8 16h5"/>';
 const NAV=[['home','داشبورد','pulse',''],['sta','سلامت سیستم','pulse','وضعیت لحظه‌ای سرور و وایرگارد: CPU، رم، دیسک، سرعت شبکه و اتصال‌ها.'],['cli','کاربران','users','برای هر کلاینت یک گروه اشتراک انتخاب کنید.'],['inb','اینباندها','layers','هر اینباند یک اینترفیس وایرگارد است.'],['nod','نودها','server','نود = سرور جداگانه با لوکیشن خودش. اینباندهای VLESS روی هر نود ساخته می‌شوند و همه در یک لینک ساب جمع می‌شوند.'],['adm','ادمین‌ها','admin','ادمین‌ها فقط کلاینت می‌سازند و کلاینت‌های خودشان را مدیریت می‌کنند؛ برای هرکدام حجم و زمان تعیین کنید.'],['set','تنظیمات','settings','دامنه، پورت، حساب مدیر و تنظیمات اشتراک پنل را از اینجا مدیریت کنید.']];
 NAV.push(['tun','تانل','tun','ساخت و مدیریت تانل BackPack بین سرور ایران و خارج؛ هر سمت می‌تواند همین سرور، یکی از نودها یا سرور دیگری با SSH باشد.']);
+NAV.push(['arvan','CDN آروان','globe','دامنه‌ها و تنظیمات اتصال به سرور اصلی را مدیریت کنید.']);
 NAV.push(['warp','WARP','globe','خروجی Cloudflare برای اینباندهای محلی Xray'],['move','مهاجرت','server','انتقال پنل به سرور تازه و تهیهٔ بستهٔ بازیابی']);
 NAV.push(['tor','Tor','tor','لوکیشن‌های Tor روی همین سرور (بدون سرور دوم): کشور را انتخاب کنید، پینگ‌ها را ببینید و با یک کلیک اینباند آن کشور را بسازید.']);
 NAV.push(['api','API و مستندات','api','اتصال پنل به ربات تلگرام یا سایت برای فروش خودکار: کلید API بسازید و طبق مستندات زیر کلاینت بسازید، تمدید کنید و لینک اشتراک را تحویل بدهید.']);
 const NAV_A=[['cli','کاربران','users','کلاینت‌های خودتان را اینجا بسازید و مدیریت کنید.'],['api','API و مستندات','api','کلید API خودتان را بسازید، سقف حجم و زمانش را کم و زیاد کنید و ربات یا سایتتان را وصل کنید؛ مصرف فقط از کلاینت‌هایی که با همان کلید ساخته می‌شوند کم می‌شود.']];
 NAV.push(['grp','گروه','group17','اینباندها را یک‌بار در گروه انتخاب و اشتراک اعضا را هم‌زمان مدیریت کنید.']);
-NAV.sort((a,b)=>['home','cli','inb','grp','nod','tun','sta','adm','api','tor','warp','move','set'].indexOf(a[0])-['home','cli','inb','grp','nod','tun','sta','adm','api','tor','warp','move','set'].indexOf(b[0]));
+NAV.sort((a,b)=>['home','cli','inb','grp','nod','tun','sta','adm','api','tor','arvan','warp','move','set'].indexOf(a[0])-['home','cli','inb','grp','nod','tun','sta','adm','api','tor','arvan','warp','move','set'].indexOf(b[0]));
 const isA=()=>S&&S.role==='admin';
 function fmtUp(sec){sec=Math.max(0,sec|0);const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60);return d?d+'d '+h+'h':h?h+'h '+m+'m':m+'m'}
 function statusBar(){const u=(S.panel&&S.panel.upd)||{},vl=S.inbounds.filter(i=>i.proto==='vless'||i.proto==='ss'||i.proto==='trojan'),vu=vl.filter(i=>i.up).length;
@@ -10195,7 +10442,7 @@ function statusModal(){const u=S.panel.upd||{};
   finally{btn.disabled=false;btn.textContent='بررسی دوباره'}
  }}
 
-const pageIcon={home:'layout-dashboard',sta:'activity',cli:'users',nod:'server',inb:'layers',grp:'group17',api:'key-round',adm:'shield-check',set:'settings',warp:'globe',move:'server',tor:'globe',tun:'waypoints'};
+const pageIcon={home:'layout-dashboard',sta:'activity',cli:'users',nod:'server',inb:'layers',grp:'group17',api:'key-round',adm:'shield-check',set:'settings',arvan:'globe',warp:'globe',move:'server',tor:'globe',tun:'waypoints'};
 const userDays=c=>c.expiry?Math.ceil((c.expiry-S.server.now)/86400):null;
 const near=c=>c.state==='active'&&userDays(c)>0&&userDays(c)<=3;
 const crowded=c=>c.state==='active'&&c.limit_bytes>0&&(c.up_bytes+c.down_bytes)>=c.limit_bytes*.9;
@@ -10247,7 +10494,7 @@ function render(){
  const cur=NV.find(n=>n[0]===TAB);
  const name=S.panel.user||'',notice=alerts(),phone=isA()?['cli','api']:['home','cli','nod'];
  const avatar=`<span class="avatar">${esc(name.slice(0,1).toUpperCase())}</span>`;
- const draw={home:dashHTML,cli:cliHTML,sta:staHTML,adm:admHTML,inb:inbHTML,grp:groupsHTML,nod:nodHTML,api:apiHTML,tun:tunHTML,warp:warpHTML,move:moveHTML,tor:torHTML,set:setHTML};
+ const draw={home:dashHTML,cli:cliHTML,sta:staHTML,adm:admHTML,inb:inbHTML,grp:groupsHTML,nod:nodHTML,api:apiHTML,tun:tunHTML,arvan:arvanHTML,warp:warpHTML,move:moveHTML,tor:torHTML,set:setHTML};
  const buttons=NV.map(([k,label])=>`${k==='adm'?'<div class="group">ابزارها و تنظیمات</div>':''}<button class="navitem raw ${k===TAB?'sel':''}" onclick="navTo('${k}')">${ico(pageIcon[k],20)}${label}</button>`).join('');
  $('#app').innerHTML=`<div class="studio"><aside class="rail">${mark}<div class="group">مدیریت</div>${buttons}
  <div class="spacer"></div>${isA()?'':`<button class="version raw" onclick="statusModal()">${ico('circle-check',16)}${S.panel.upd.available?'آپدیت موجود است':'نسخهٔ پنل'}<b dir="ltr">v${esc(S.panel.upd.current)}</b></button>`}
@@ -10380,6 +10627,83 @@ let TOR=null,TORT=null,TORQ='',TORAUTO=false;const TORBUSY={},TORMSG={},TORTEST=
 const torC=()=>(S&&S.tor&&S.tor.countries)||[];
 const torDt=t=>t?new Date(t*1000).toLocaleString('fa-IR'):'—';
 let moveState='',warpState='',moving=false,warping=false;
+function arvanRows(){
+ return S.inbounds.filter(i=>['vless','trojan'].includes(i.proto)&&i.xcfg?.arvan_hosts).flatMap(i=>i.xcfg.arvan_hosts.split(',').map(host=>({i,host})))
+}
+function arvanHTML(){
+ const rows=arvanRows();
+ return `<div class="card"><div class="row"><div class="ch">${ico('globe')} ساخت اینباند آروان</div><span class="tag">TLS · 443</span></div>
+ <p class="mut">دامنه‌های خودت را وارد کن. هر دامنه یک آدرس در ساب دارد و مصرف همه روی همان کلاینت حساب می‌شود. اولین دامنه برای لینک تکی است.</p>
+ <div class="fg"><label for="avhosts">دامنه‌ها · حداکثر ۸ مورد، هر خط یکی</label><textarea id="avhosts" dir="ltr" rows="2" placeholder="edge.example.com"></textarea></div>
+ <div class="g2"><div class="fg"><label for="avproto">پروتکل</label><select id="avproto"><option value="vless">VLESS</option><option value="trojan">Trojan</option></select></div>
+ <div class="fg"><label for="avmode">روش انتقال</label><select id="avmode" onchange="avHint()"><option value="ws">WebSocket</option><option value="xhttp">XHTTP</option><option value="httpupgrade">HTTPUpgrade</option><option value="grpc">gRPC</option></select></div></div>
+ <p id="avhint" class="mut sm">عبور WebSocket و پاسخ Upgrade را از مبدأ تا لبه بررسی کن.</p>
+ <div class="acts"><button class="p" onclick="avNew()">ادامه در فرم اینباند</button></div>
+ <details><summary>تنظیمات لازم در آروان و سرور اصلی</summary>
+ <p>۱. رکورد ابری را به IP سرور اصلی وصل کن. گواهی لبه باید همهٔ نام‌ها را پوشش دهد.</p>
+ <p>۲. سمت مبدأ HTTPS با اعتبارسنجی گواهی را فعال کن. گواهی معتبر همان دامنه‌ها را روی سرور نصب کن. برای پورت غیر ۴۴۳ نگاشت پورت یا پراکسی معکوس لازم است.</p>
+ <p>۳. کش مسیر را خاموش کن و تنظیمات مدت اتصال، ارسال بدنه و پشتیبانی روش انتقال را در پلن خودت بررسی کن. برای اشتراک، کش مسیر /sub/ هم باید خاموش باشد.</p>
+ <p>۴. پس از ساخت، اینباند را در گروه قرار بده. دامنه‌ها از زبانه TLS فرم اینباند قابل تغییرند.</p>
+ <a href="https://docs.arvancloud.ir/fa/cdn/https-settings/" target="_blank" rel="noreferrer">مستندات HTTPS آروان</a></details></div>
+ <div class="card" style="margin-top:14px"><div class="row"><div class="ch">اتصال‌ها · ${rows.length}</div>${rows.length?'<button class="s" onclick="avAll(this)">تست همه</button>':''}</div>
+ <p class="mut sm">تست از سرور پنل روی نخستین IPv4 انجام می‌شود. پاسخ لبه یا حتی ارتقای WebSocket، اتصال نهایی کاربر و اینترنت خارجی را تضمین نمی‌کند.</p>
+ ${rows.map(({i,host},n)=>`<div style="border-top:1px solid #8494aa33;padding:12px 0;overflow-wrap:anywhere"><bdi dir="ltr">${esc(host)}</bdi>
+ <p class="mut sm">${esc(i.name)} · ${esc(i.proto)} · ${esc(i.xcfg.transport)} · ${i.enabled?'فعال':'خاموش'} · مبدأ ${i.port}</p>
+ <div class="acts"><button class="s avtest" onclick="avProbe(${n},this)">تست مسیر</button><button class="s" onclick="checkInbound15(${+i.id},this)">بررسی مبدأ</button><button class="s" onclick="editInb(${+i.id})">ویرایش</button></div>
+ <p id="avres${n}" role="status"></p></div>`).join('')||'<p class="mut">هنوز دامنه‌ای برای اینباندها ثبت نشده.</p>'}</div>
+ <div class="card" style="margin-top:14px"><div class="ch">DNS آروان · اختیاری</div>
+ <p class="mut sm">کلید محدود به دامنه را از طریق HTTPS وارد کن. کلید فقط برای همین درخواست استفاده و از فرم پاک می‌شود. پروفایل اینباند بدون کلید هم کار می‌کند.</p>
+ <div class="fg"><label for="avkey">کلید API</label><input id="avkey" type="password" dir="ltr" autocomplete="off"></div>
+ <div class="fg"><label for="avzone">دامنهٔ اصلی</label><input dir="ltr" id="avzone" placeholder="example.com"></div>
+ <div class="acts"><button class="s" onclick="avDNS('zones',this)">دامنه‌های حساب</button><button class="s" onclick="avDNS('records',this)">خواندن رکوردها</button></div>
+ <details><summary>افزودن رکورد ابری A</summary>
+ <div class="g2"><div class="fg"><label for="avhost">زیردامنه کامل</label><input dir="ltr" id="avhost" placeholder="edge.example.com"></div>
+ <div class="fg"><label for="avip">IPv4 عمومی مبدأ</label><input dir="ltr" id="avip"></div></div>
+ <button class="p" onclick="avDNS('create',this)">ساخت رکورد جدید</button></details>
+ <p id="avmsg" role="status"></p><div id="avlist" style="max-height:340px;overflow:auto;overflow-wrap:anywhere"></div></div>`
+}
+function avHint(){
+ $('#avhint').textContent=({ws:'عبور WebSocket و پاسخ Upgrade را بررسی کن.',grpc:'نیاز به HTTP/2 در دو سمت، عبور gRPC و نام سرویس یکسان دارد.',xhttp:'روش ارسال را در فرم انتخاب کن. بافر پاسخ، کش و محدودیت بدنه در CDN روی نتیجه اثر می‌گذارند.',httpupgrade:'عبور هدرهای Upgrade و Connection لازم است.'})[$('#avmode').value]+' پشتیبانی پلن را جداگانه بررسی کن.'
+}
+function avNew(){
+ const hosts=$('#avhosts').value.trim(),t=$('#avmode').value;
+ if(!hosts)return toast('حداقل یک دامنه وارد کن',1);
+ let name='arvan',j=1;while(S.inbounds.some(i=>i.name===name))name='arvan'+(++j);
+ newInb({name,proto:$('#avproto').value,port:443,endpoint_port:443,x_security:'tls',x_transport:t,x_arvan_hosts:hosts,x_flow:'',x_host:'',x_authority:'',x_sni:'',x_tls_mode:'files',x_path:'/connect',x_service_name:'connect',x_alpn:t==='grpc'?'h2':t==='xhttp'?'h2,http/1.1':'http/1.1'})
+}
+async function avProbe(n,button){
+ const {i,host}=arvanRows()[n],el=$('#avres'+n);
+ button.disabled=true;el.textContent='بررسی DNS و TLS…';
+ try{
+ const r=await api('/arvan/check/'+i.id,'POST',{host});
+ const stage=({upgraded:'ارتقای WebSocket تأیید شد',edge:'TLS لبه تأیید شد؛ عبور ترافیک بررسی نشده',certificate:'گواهی نامعتبر',ALPN:'مذاکره h2 ناموفق'})[r.stage]||'توقف در '+r.stage;
+ el.textContent=[stage,r.ip,r.status&&'HTTP '+r.status,r.alpn,r.ms+' ms',r.expires&&'انقضا '+r.expires].filter(Boolean).join(' · ')
+ }catch(e){el.textContent=e.message}finally{button.disabled=false}
+}
+async function avAll(btn){
+ btn.disabled=true;
+ try{for(const [n,b] of [...document.querySelectorAll('.avtest')].entries()){if(!btn.isConnected)break;if(!b.disabled)await avProbe(n,b)}}finally{btn.disabled=false}
+}
+async function avDNS(action,btn){
+ if(!window.isSecureContext)return toast('HTTPS یا تونل localhost لازم است',1);
+ const v=k=>$('#av'+k).value.trim(),host=v('host').toLowerCase(),zone=v('zone'),ip=v('ip'),key=v('key'),msg=$('#avmsg'),list=$('#avlist');
+ if(!key)return toast('کلید API را وارد کن',1);
+ if(action==='create'&&!confirm(`رکورد ابری جدید ${host} به مقصد ${ip} در ${zone} ساخته شود؟`))return;
+ $('#avkey').value='';msg.textContent='در حال ارتباط با آروان…';list.replaceChildren();btn.disabled=true;
+ try{
+ const d=await api('/arvan/dns','POST',{action,key,zone,host,ip,confirm:host});
+ if(action==='create'){msg.textContent=d.verified?'رکورد ابری ثبت و دوباره خوانده شد':'درخواست پذیرفته شد؛ پیش از تکرار، وضعیت را در آروان بررسی کن';return}
+ const items=d.zones||d.records.filter(r=>['A','AAAA','CNAME'].includes(r.type));
+ msg.textContent=items.length+' مورد';
+ for(const item of items){
+ const b=document.createElement('button');b.className='s';b.style.cssText='display:block;margin:6px 0;max-width:100%;white-space:normal;overflow-wrap:anywhere';b.dir='ltr';
+ b.textContent=d.zones?item:[item.name,item.type,item.cloud?'CDN':'DNS',item.addresses.join(', '),'TTL '+item.ttl].join(' · ');
+ b.onclick=()=>{if(d.zones)$('#avzone').value=item;else $('#avhosts').value=[...new Set([v('hosts'),item.name].filter(Boolean))].join('\n');toast('به فرم اضافه شد')};
+ list.appendChild(b)
+ }
+ }catch(e){msg.textContent=e.message}finally{btn.disabled=false}
+}
+
 function warpHTML(){
  return `<div class="card"><div class="ch">Cloudflare WARP</div>
  <p>خروجی پراکسی محلی روی <bdi>127.0.0.1:40000</bdi> برای VLESS، Trojan و Shadowsocks. فقط TCP و DNS؛ بقیهٔ UDP مسدود است. قطع پراکسی باعث قطع مسیر می‌شود.</p>
@@ -10642,7 +10966,7 @@ function inbHTML(){return `<div class="bar2"><span></span><button class="p" oncl
  (S.inbounds.map(i=>`<article class="card ${i.up?'up':''}"><div class="row"><h3>${esc(i.name)}<small>${esc(i.remark)}</small>${i.awg?' <span class="tag">AmneziaWG</span>':''}${i.proto==='mtproto'?' <span class="tag">Telegram · MTProto</span>':''}${i.proto==='l2tp'?' <span class="tag">L2TP/IPsec</span>':''}${i.proto==='ovpn'?' <span class="tag">OpenVPN</span>':''}${i.proto==='vless'?' <span class="tag">VLESS</span>':''}${i.proto==='ss'?' <span class="tag">Shadowsocks</span>':''}${i.proto==='trojan'?' <span class="tag">Trojan</span>':''}${(i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')&&i.xcfg&&i.xcfg.custom_sub?' <span class="tag">ساب کاستوم</span>':''}${i.node_id?` <span class="tag">نود: ${esc(nodName(i.node_id))}</span>`:''}${i.exclude_sub?' <span class="tag">خارج از ساب</span>':''}${i.xcfg&&i.xcfg.exit?` <span class="tag">${esc(String(i.xcfg.exit).replace('tor:','Tor '))}</span>`:''}</h3>
  <span class="b ${i.enabled?(i.up?'ok':'warn'):''}">${i.enabled?(S.probe_pending?'در حال بررسی':i.up?'بالا':'پایین (خطا؟)'):'غیرفعال'}</span></div>
  <div class="meta"><span>پورت: <b>${i.proto==='mtproto'?i.port+'/tcp':i.proto==='l2tp'?'500, 4500/udp':i.proto==='ovpn'?i.port+'/'+esc(i.ovpn.transport):(i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')?i.port+'/'+i.net:i.port+'/udp'}</b></span>${(i.proto==='mtproto'||i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')?'':`<span>IPv4: <b>${esc(i.address4)}</b></span>`}${i.address6?`<span>IPv6: <b>${esc(i.address6)}</b></span>`:''}
- <span>Endpoint: <b>${esc(i.endpoint||'(آدرس پنل)')}${i.endpoint_port?':'+i.endpoint_port:''}</b></span>${i.proto==='mtproto'?`<span>حالت: <b>${esc(i.mt.mode.toUpperCase())}</b></span>
+ ${i.xcfg?.arvan_hosts?'<span class="tag">CDN آروان · '+esc(i.xcfg.arvan_hosts.split(',').length)+'</span>':''}<span>Endpoint: <b>${esc(i.endpoint||'(آدرس پنل)')}${i.endpoint_port?':'+i.endpoint_port:''}</b></span>${i.proto==='mtproto'?`<span>حالت: <b>${esc(i.mt.mode.toUpperCase())}</b></span>
  <span>${i.mt.access==='shared'?'لینک عمومی':'اختصاصی · '+fa(i.clients)+' کلاینت'}</span>
  <span>اتصال TCP هر کلید: <b>${i.mt.max_tcp?fa(i.mt.max_tcp):'نامحدود'}</b></span>`:`<span>DNS: <b>${esc(i.dns||'—')}</b></span>
  <span>MTU: <b>${i.mtu||'پیش‌فرض'}</b></span><span>کلاینت: <b>${i.clients}</b></span>
@@ -10786,6 +11110,7 @@ const INB=[{s:'اصلی',tab:'پایه'},
  {k:'x_spider_x',l:'SpiderX',p:'vless trojan',w:'x_security=reality',ph:'/'},
  {k:'x_reality_priv',l:'کلید خصوصی Reality (اختیاری)',p:'vless trojan',w:'x_security=reality',h:'خالی = ساخت خودکار / بدون تغییر. کلید عمومی در کارت اینباند نمایش داده می‌شود.'},
  {s:'TLS',tab:'TLS',p:'vless trojan',w:'x_security=tls'},
+ {k:'x_arvan_hosts',l:'دامنه‌های CDN آروان (اختیاری)',p:'vless trojan',t:'textarea',w:'x_security=tls',ph:'cdn.example.com, edge.example.com',h:'هر دامنه یک کانفیگ ساب روی ۴۴۳ می‌سازد. Host، SNI و Authority خالی باشند. برای لغو، دامنه‌ها را پاک کنید.'},
  {k:'x_tls_mode',l:'منبع گواهی',t:'select',p:'vless trojan',w:'x_security=tls',opts:[['panel','گواهی پنل (دامنهٔ ثبت‌شده در sepipanel)'],['files','فایل‌های گواهی روی سرور'],['self','خودامضا (برای تست/پشت CDN)']]},
  {k:'x_tls_cert',l:'مسیر fullchain.pem',p:'vless trojan',w:'x_security=tls,x_tls_mode=files',ph:'/etc/letsencrypt/live/example.com/fullchain.pem'},
  {k:'x_tls_key',l:'مسیر privkey.pem',p:'vless trojan',w:'x_security=tls,x_tls_mode=files',ph:'/etc/letsencrypt/live/example.com/privkey.pem'},
@@ -10886,7 +11211,7 @@ function formModal(title,fields,vals,edit,onSave){
  const fixTab=()=>{const on=m.querySelector('.tb.on');if(on&&on.style.display==='none'){const f=[...m.querySelectorAll('.tb')].find(b=>b.style.display!=='none');if(f)showTab(m,f.dataset.t)}};
  const ps=m.querySelector('#f_proto');
  if(ps){const g=k=>m.querySelector('#f_'+k);const w={port:g('port')&&g('port').value,mtu:g('mtu')&&g('mtu').value};
-   const DM={mtproto:{name:'telegram',port:'443'},wg:{name:g('name')&&g('name').value,port:w.port,mtu:w.mtu},l2tp:{name:'l2tp',mtu:'1400'},ovpn:{name:'ovpn',port:'1194',mtu:'0'},vless:{name:'vless',port:'443',x_security:'reality',x_flow:'xtls-rprx-vision'},ss:{name:'ss',port:'8388'},trojan:{name:'trojan',port:'443',x_security:'tls',x_flow:''}};let lastP=vals.clone?ps.value:null;
+   const DM={mtproto:{name:'telegram',port:'443'},wg:{name:g('name')&&g('name').value,port:w.port,mtu:w.mtu},l2tp:{name:'l2tp',mtu:'1400'},ovpn:{name:'ovpn',port:'1194',mtu:'0'},vless:{name:'vless',port:'443',x_security:'reality',x_flow:'xtls-rprx-vision'},ss:{name:'ss',port:'8388'},trojan:{name:'trojan',port:'443',x_security:'tls',x_flow:''}};let lastP=(vals.clone||vals.x_arvan_hosts)?ps.value:null;
    const val=k=>{const e=g(k);return e?(e.type==='checkbox'?(e.checked?'1':'0'):e.value):''};
    const okW=w=>!w||w.split(',').every(c=>{const [k,vs]=c.split('=');return vs.split('|').includes(val(k))});
    const ap=()=>{if(!edit&&ps.value!==lastP){lastP=ps.value;const d=DM[ps.value]||{};for(const k of ['name','port','mtu','x_security','x_flow']){const e=g(k);if(e&&d[k]!=null&&(k!=='name'||/^(wg\d*|l2tp|ovpn|vless|ss|trojan|telegram)$/.test(e.value)))e.value=d[k]}}
@@ -11333,7 +11658,7 @@ async function restartPanel(){if(!confirm('پنل ری‌استارت می‌ش�
 function issueCert(){toast('در حال گرفتن گواهی… (تا ۲ دقیقه)');act(()=>api('/panel/cert','POST',{domain:$('#p_dom').value,email:$('#p_mail').value}),'گواهی ساخته شد؛ پنل را ری‌استارت کنید')}
 async function saveAcct(){try{await api('/panel/account','POST',{current:$('#a_cur').value,user:$('#a_user').value,password:$('#a_new').value});toast('ذخیره شد');$('#a_cur').value='';$('#a_new').value='';await load()}catch(e){toast(e.message,1)}}
 setInterval(()=>{if(S&&S.probe_pending&&TAB==='inb'&&!document.hidden&&!$('.ov')&&!selecting)load(true)},3000);
-load();setInterval(()=>{if(S&&!document.hidden&&!['set','move','warp'].includes(TAB)&&!document.querySelector('.ov')&&TAB!=='tun'&&TAB!=='sta'&&document.activeElement!==$('#cq')&&!selecting)load(true)},20000);
+load();setInterval(()=>{if(S&&!document.hidden&&!['set','move','warp','arvan'].includes(TAB)&&!document.querySelector('.ov')&&TAB!=='tun'&&TAB!=='sta'&&document.activeElement!==$('#cq')&&!selecting)load(true)},20000);
 </script></body></html>"""
 
 

@@ -530,3 +530,80 @@ class PanelTests(unittest.TestCase):
                 good = server.ssl_context
                 p.check_cert()
                 self.assertIs(server.ssl_context,good)
+
+    def test_arvan_multi_host_subscriptions(self):
+        import json
+        import os
+        from urllib.parse import urlsplit, parse_qs
+        p = self.p
+        cid = p.x("INSERT INTO clients(name,token) VALUES('cdn','cdn-test')")
+        cli = p.app.test_client()
+        exe = os.environ.get("XRAY_TEST_BIN")
+        for idx, t in enumerate(("ws", "xhttp", "grpc", "httpupgrade")):
+            ib = self.xray_fixture("trojan" if idx % 2 else "vless", 25500+idx, security="tls",
+                                   transport=t, tls_mode="files", tls_cert=self.cert, tls_key=self.key,
+                                   arvan_hosts="a.example.com, B.example.com\na.example.com",
+                                   service_name="test", path="/connect", custom_sub=1)
+            p.add_or_update_link(cid, ib, {})
+            cfg = p.xray_build(ib)
+            self.assertNotIn("b.example.com", json.dumps(cfg))
+            if exe:
+                path = self.folder/"cdn.json"
+                path.write_text(json.dumps(cfg))
+                subprocess.run([exe, "run", "-test", "-c", str(path)], capture_output=True, check=True)
+        data = cli.get("/sub/cdn-test?format=json").get_json()
+        self.assertEqual(len(data), 8)
+        for i, row in enumerate(data):
+            u = urlsplit(row["uri"])
+            target = ("a.example.com", "b.example.com")[i % 2]
+            self.assertEqual((u.hostname, u.port), (target, 443))
+            args = parse_qs(u.query)
+            self.assertEqual(args["sni"], [target])
+            self.assertEqual(args["authority" if args["type"] == ["grpc"] else "host"], [target])
+            self.assertNotIn("allowInsecure", args)
+        custom = cli.get("/sub/cdn-test/custom?format=flat").get_json()
+        self.assertEqual(len(custom), 8)
+        for i, cfg in enumerate(custom):
+            self.assertEqual(cfg["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"],
+                             ("a.example.com", "b.example.com")[i % 2])
+            if exe:
+                path.write_text(json.dumps(cfg))
+                subprocess.run([exe, "run", "-test", "-c", str(path)], capture_output=True, check=True)
+        self.assertEqual(len(p.q("SELECT * FROM client_inbound WHERE client_id=?", (cid,))), 4)
+        self.assertIn(b"b.example.com", cli.get("/sub/cdn-test?format=html").data)
+
+    def test_arvan_validation(self):
+        p = self.p
+        for domain in ("localhost", "1.1.1.1", "http://example.com", "bad.example:443","*.example.com"):
+            with self.assertRaises(p.Err):
+                p.arvan_domain(domain)
+        with self.assertRaises(p.Err):
+            self.xray_fixture("vless", 25550, security="none", transport="ws", arvan_hosts="a.example.com")
+        with self.assertRaises(p.Err):
+            p.arvan_hosts(",".join(str(i)+".example.com" for i in range(9)))
+
+    def test_arvan_update_existing_subscription(self):
+        import json
+        p = self.p
+        cid = p.x("INSERT INTO clients(name,token) VALUES('cdn2','cdn-existing')")
+        ib = self.xray_fixture("vless", 25551, security="tls", transport="ws", tls_mode="files",
+                               tls_cert=self.cert, tls_key=self.key, arvan_hosts="a.example.com,b.example.com")
+        p.add_or_update_link(cid, ib, {})
+        cl = p.app.test_client()
+        uri = "/sub/cdn-existing?format=raw"
+        self.assertEqual(cl.get(uri).data.count(b"vless://"), 2)
+        obj = p.parse_inbound(dict(name=ib["name"], proto="vless", port=ib["port"],
+                                   xcfg={"arvan_hosts":"c.example.com"}), ib)
+        self.assertEqual(json.loads(obj["xcfg"])["arvan_hosts"],"c.example.com")
+        p.x("UPDATE inbounds SET xcfg=? WHERE id=?", (obj["xcfg"],ib["id"]))
+        data = cl.get(uri).data
+        self.assertIn(b"@c.example.com:443", data)
+        self.assertNotIn(b"@b.example.com", data)
+        self.assertEqual(data.count(b"vless://"),1)
+        p.x("UPDATE inbounds SET exclude_sub=1 WHERE id=?", (ib["id"],))
+        self.assertEqual(cl.get(uri).data,b"")
+
+    def test_arvan_reject_bad_key(self):
+        with self.assertRaises(self.p.Err):
+            self.xray_fixture("trojan", 25552, security="tls", transport="ws", tls_mode="files",
+                              tls_cert=self.cert, tls_key=self.cert, arvan_hosts="test.example.com")
