@@ -153,7 +153,7 @@ class PanelTests(unittest.TestCase):
     def test_version(self):
         p = self.p
         self.assertEqual(p.PANEL_VERSION, (ROOT / "VERSION").read_text().strip())
-        with patch.object(p.urllib.request, "urlopen", return_value=io.BytesIO(b"1.3.1\n")):
+        with patch.object(p.urllib.request, "urlopen", return_value=io.BytesIO(b"9.0.0\n")):
             p.check_update()
             self.assertTrue(p.update_info()["available"])
 
@@ -289,3 +289,31 @@ class PanelTests(unittest.TestCase):
             sync.assert_called_once_with(iid)
         self.assertEqual(p.q("SELECT SUM(enabled) FROM clients WHERE id IN (?,?)", ids, True)[0], 0)
 
+
+    def test_update_button_response(self):
+        p = self.p
+        client = self.session_client()
+        path = "/private-test/api/update/check"
+        headers = {"X-Requested-With": "sepipanel"}
+        with patch.dict(p.UPD):
+            for version, available in [(p.PANEL_VERSION, False), ("9.0.0", True)]:
+                with patch.object(p.urllib.request, "urlopen", return_value=io.BytesIO(version.encode())):
+                    response = client.post(path, headers=headers)
+                self.assertEqual(response.status_code, 200)
+                data = response.get_json()
+                self.assertEqual(data["latest"], version)
+                self.assertEqual(data["source"], "branch")
+                self.assertEqual(data["available"], available)
+                self.assertEqual(data["err"], "")
+            with patch.object(p.urllib.request, "urlopen", side_effect=TimeoutError):
+                response = client.post(path, headers=headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.get_json()["err"])
+            self.assertFalse(response.get_json()["available"])
+            self.assertEqual(response.get_json()["latest"], "")
+            with patch.object(p.urllib.request, "urlopen",
+                              side_effect=[TimeoutError(), io.BytesIO(b'{"tag_name":"v1.0.0"}')]):
+                data = client.post(path, headers=headers).get_json()
+            self.assertEqual(data["source"], "release")
+            self.assertEqual(data["latest"], "1.0.0")
+            self.assertFalse(data["available"])

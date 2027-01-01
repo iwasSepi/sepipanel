@@ -39,7 +39,7 @@ AWG_DIR        = "/etc/amnezia/amneziawg"   # اینباندهای AmneziaWG
 DB_PATH        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sepipanel.db")
 STATS_INTERVAL = 15                      # ثانیه
 PUBLIC_URL     = ""                      # مثلا https://panel.example.com ؛ خالی = خودکار
-PANEL_VERSION  = "1.3.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
+PANEL_VERSION  = "1.3.1"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
 DEFAULT_REPO   = "iwasSepi/sepipanel"
 # ==========================================================================
 
@@ -3675,7 +3675,7 @@ def tls_files():
     return (c, k) if c and k and os.path.isfile(c) and os.path.isfile(k) else None
 
 
-UPD = {"latest": "", "url": "", "checked": 0, "err": ""}
+UPD = {"latest": "", "url": "", "checked": 0, "err": "", "source": ""}
 PANEL_STARTED = time.time()
 
 
@@ -3708,7 +3708,7 @@ def check_update():
             version = r.read(64).decode("ascii").strip()
         if re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", version):
             UPD.update(latest=version, url=f"https://github.com/{repo}/tree/{branch}",
-                       err="", checked=int(time.time()))
+                       err="", source="branch", checked=now())
             return
     except Exception:
         pass
@@ -3723,12 +3723,15 @@ def check_update():
                 j = json.loads(r.read().decode())
             tag = j[0]["name"] if j else ""
             url = f"https://github.com/{repo}/releases"
-        if not url.startswith(f"https://github.com/{repo}"):
+        version = str(tag).lstrip("vV")
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", version):
+            raise ValueError("No stable version")
+        if not isinstance(url, str) or not url.startswith(f"https://github.com/{repo}/"):
             url = f"https://github.com/{repo}/releases"
-        UPD.update(latest=str(tag).lstrip("vV")[:20], url=url, err="")
-    except Exception as e:
-        UPD["err"] = str(e)[:120]
-    UPD["checked"] = int(time.time())
+        UPD.update(latest=version, url=url, err="", source="release", checked=now())
+    except Exception:
+        UPD.update(latest="", url="", checked=now(), source="",
+                   err="بررسی نسخه از گیت‌هاب ناموفق بود. اتصال سرور را بررسی و دوباره تلاش کنید.")
 
 
 def update_loop():
@@ -3742,9 +3745,11 @@ def update_loop():
 
 
 def update_info():
-    lt = UPD["latest"]
-    return dict(current=PANEL_VERSION, latest=lt, url=UPD["url"], checked=UPD["checked"],
-                available=bool(lt) and _ver_t(lt) > _ver_t(PANEL_VERSION), repo=repo_name())
+    info = UPD.copy()
+    latest = info["latest"]
+    info.update(current=PANEL_VERSION, repo=repo_name(),
+                available=bool(latest) and _ver_t(latest) > _ver_t(PANEL_VERSION))
+    return info
 
 
 def panel_info():
@@ -5817,7 +5822,7 @@ def tor_bridges_save():
 @auth
 def update_check_api():
     check_update()
-    return jsonify(update_info(), err=UPD["err"])
+    return jsonify(update_info())
 
 
 @app.get("/api/state")
@@ -7878,11 +7883,22 @@ function statusBar(){const u=(S.panel&&S.panel.upd)||{},vl=S.inbounds.filter(i=>
  if(u.available)h+=`<button class="sp upd" onclick="statusModal()" title="نسخهٔ جدید در گیت‌هاب"><svg class="ic" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span>پنل نیاز به آپدیت دارد</span><em>v${esc(u.latest)}</em></button>`;
  return h}
 function statusModal(){const u=S.panel.upd||{};
- const m=modal(`<h2>وضعیت پنل</h2><div class="kv"><span>نسخهٔ نصب‌شده</span><b dir="ltr">v${esc(u.current)}</b><span>آخرین نسخهٔ گیت‌هاب</span><b dir="ltr">${u.latest?'v'+esc(u.latest):'—'}</b><span>زمان فعالیت</span><b dir="ltr">${fmtUp(Date.now()/1000-S.panel.started)}</b></div>
- ${u.available?`<p class="updnote">نسخهٔ جدید منتشر شده. برای آپدیت در ترمینال سرور بزنید (دیتابیس و رمز حفظ می‌شود):</p><pre class="cmd" dir="ltr">sepipanel update</pre>${u.url?`<a class="s" style="display:inline-block;text-decoration:none;padding:8px 14px" href="${esc(u.url)}" target="_blank" rel="noopener">مشاهدهٔ ریلیز در گیت‌هاب</a>`:''}`:'<p class="mut">پنل شما آخرین نسخه است ✔</p>'}
+ const m=modal(`<h2>وضعیت پنل</h2><div class="kv"><span>نسخهٔ نصب‌شده</span><b dir="ltr">v${esc(u.current)}</b><span>${u.source==='release'?'آخرین انتشار یا تگ':'نسخهٔ شاخهٔ نصب'}</span><b dir="ltr">${u.latest?'v'+esc(u.latest):'—'}</b><span>زمان فعالیت</span><b dir="ltr">${fmtUp(Date.now()/1000-S.panel.started)}</b></div>
+ ${u.err?`<p class="mut" role="alert">${esc(u.err)}</p>`:!u.latest?'<p class="mut">هنوز نسخه‌ای از گیت‌هاب دریافت نشده است.</p>':u.available?`<p class="updnote">نسخهٔ جدید منتشر شده. برای آپدیت در ترمینال سرور بزنید (دیتابیس و رمز حفظ می‌شود):</p><pre class="cmd" dir="ltr">sepipanel update</pre>${u.url?`<a class="s" style="display:inline-block;text-decoration:none;padding:8px 14px" href="${esc(u.url)}" target="_blank" rel="noopener">مشاهده در گیت‌هاب</a>`:''}`:u.source==='release'?'<p class="mut">فایل نسخهٔ شاخه در دسترس نبود. فقط انتشارها یا تگ‌های گیت‌هاب بررسی شدند.</p>':u.current===u.latest?'<p class="mut">پنل شما به‌روز است ✔</p>':'<p class="mut">نسخهٔ نصب‌شده از نسخهٔ اعلام‌شده در گیت‌هاب جدیدتر است.</p>'}
  <div class="mfoot"><button class="s" id="mc">بستن</button><button class="p" id="mk">بررسی دوباره</button></div>`);
  m.querySelector('#mc').onclick=()=>m.remove();
- m.querySelector('#mk').onclick=async()=>{try{S.panel.upd=await api('/update/check','POST');m.remove();render();statusModal()}catch(e){toast(e.message,1)}}}
+ const btn=m.querySelector('#mk');
+ btn.onclick=async()=>{
+  btn.disabled=true;btn.textContent='در حال بررسی…';
+  try{
+   const info=await api('/update/check','POST');
+   if(!S||isA()||!m.isConnected)return;
+   S.panel.upd=info;m.remove();
+   if(TAB==='home')render();
+   statusModal()
+  }catch(e){toast(e.message,1)}
+  finally{btn.disabled=false;btn.textContent='بررسی دوباره'}
+ }}
 
 const pageIcon={home:'layout-dashboard',sta:'activity',cli:'users',nod:'server',inb:'layers',api:'key-round',adm:'shield-check',set:'settings',tor:'globe',tun:'waypoints'};
 const userDays=c=>c.expiry?Math.ceil((c.expiry-S.server.now)/86400):null;
