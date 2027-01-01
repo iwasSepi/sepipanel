@@ -20,6 +20,7 @@ SepiPanel — پنل مدیریت WireGuard (تک‌فایل)
 import uuid, urllib.request, zipfile, tempfile, string, os, re, io, sys, json, time, html, base64, secrets, sqlite3, hmac, hashlib, shutil, socket, ssl, ipaddress, subprocess, threading, logging, collections, platform, shlex
 from urllib.parse import quote, urlsplit
 from functools import wraps
+from werkzeug.serving import ThreadedWSGIServer, WSGIRequestHandler
 
 from flask import Flask, request, jsonify, session, Response, abort, g
 
@@ -38,7 +39,7 @@ AWG_DIR        = "/etc/amnezia/amneziawg"   # اینباندهای AmneziaWG
 DB_PATH        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sepipanel.db")
 STATS_INTERVAL = 15                      # ثانیه
 PUBLIC_URL     = ""                      # مثلا https://panel.example.com ؛ خالی = خودکار
-PANEL_VERSION  = "1.1.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
+PANEL_VERSION  = "1.2.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
 DEFAULT_REPO   = "iwasSepi/sepipanel"
 # ==========================================================================
 
@@ -3465,6 +3466,29 @@ if not _sk:
 app.secret_key = _sk
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict", PERMANENT_SESSION_LIFETIME=7 * 86400)
 FAILS = {}
+WEB_LIMIT = 128
+TLS_TIMEOUT = 8
+WEB_LOCK = threading.Lock()
+WEB = dict(active=0, peak=0, rejected=0, tls_timeouts=0, tls_errors=0,
+           sub_ok=0, sub_errors=0, node_skips=0)
+
+
+def web_count(key):
+    with WEB_LOCK:
+        WEB[key] += 1
+
+
+def health_snapshot():
+    with WEB_LOCK:
+        data = dict(WEB)
+    with _NODE_G:
+        data["node_checks"] = len(_NODE_CHECKS)
+    data.update(limit=WEB_LIMIT, tls=RUN["tls"], version=PANEL_VERSION)
+    try:
+        data["open_files"] = len(os.listdir("/proc/self/fd"))
+    except OSError:
+        data["open_files"] = None
+    return data
 
 
 def base_url():
@@ -3659,19 +3683,35 @@ def _ver_t(v):
     return tuple(int(n) for n in re.findall(r"\d+", str(v))[:4]) or (0,)
 
 
-def repo_name():
+def repo_source():
     try:
-        r = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".repo")).read().split()[0]
-        if re.fullmatch(r"[\w.-]+/[\w.-]+", r):
-            return r
-    except Exception:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".repo")) as f:
+            fields = f.read().split()
+        if fields and re.fullmatch(r"[\w.-]+/[\w.-]+", fields[0]):
+            branch = fields[1] if len(fields) > 1 and re.fullmatch(r"[\w./-]+", fields[1]) else "main"
+            return fields[0], branch
+    except OSError:
         pass
-    return DEFAULT_REPO
+    return DEFAULT_REPO, "main"
+
+
+def repo_name():
+    return repo_source()[0]
 
 
 def check_update():
-    """آخرین ریلیز گیت‌هاب را می‌خواند (اگر ریلیز نبود، آخرین تگ)."""
-    repo = repo_name()
+    """Prefer the installer's branch. Older repositories may only publish releases."""
+    repo, branch = repo_source()
+    try:
+        source = f"https://raw.githubusercontent.com/{repo}/{branch}/VERSION"
+        with urllib.request.urlopen(source, timeout=10) as r:
+            version = r.read(64).decode("ascii").strip()
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", version):
+            UPD.update(latest=version, url=f"https://github.com/{repo}/tree/{branch}",
+                       err="", checked=int(time.time()))
+            return
+    except Exception:
+        pass
     hdr = {"User-Agent": "sepipanel", "Accept": "application/vnd.github+json"}
     try:
         try:
@@ -3795,6 +3835,11 @@ def guard():
 
 @app.after_request
 def sec_headers(r):
+    if request.endpoint == "sub":
+        if 200 <= r.status_code < 300:
+            web_count("sub_ok")
+        elif r.status_code >= 500:
+            web_count("sub_errors")
     h = r.headers
     if request.path.startswith("/api/"):
         h["Cache-Control"] = "no-store"
@@ -4130,6 +4175,7 @@ class _Remote:
         self.run(f"mkdir -p {os.path.dirname(path)}")
         sf = self.c.open_sftp()
         try:
+            sf.get_channel().settimeout(60)
             with sf.open(path, "wb") as f:
                 f.write(data if isinstance(data, bytes) else data.encode())
             sf.chmod(path, mode)
@@ -4139,6 +4185,7 @@ class _Remote:
     def get(self, path):
         sf = self.c.open_sftp()
         try:
+            sf.get_channel().settimeout(60)
             with sf.open(path, "rb") as f:
                 return f.read()
         finally:
@@ -4531,6 +4578,34 @@ def bp_node_list(n):
     return r[1], r[2]
 
 
+def bp_fetch(n):
+    nid = n["id"]
+    with _NODE_G:
+        if nid in _BP_FETCHES:
+            return _BP_FETCHES[nid]
+        done, result = _BP_FETCHES[nid] = (threading.Event(), [])
+
+    def fetch():
+        try:
+            result.append(bp_node_list(n))
+        except Exception:
+            log.exception("tunnel status")
+            result.append((None, "خطا در بررسی تانل"))
+        finally:
+            done.set()
+            with _NODE_G:
+                _BP_FETCHES.pop(nid, None)
+    try:
+        threading.Thread(target=fetch, daemon=True).start()
+    except Exception:
+        result.append((None, "امکان شروع بررسی تانل نیست"))
+        done.set()
+        with _NODE_G:
+            _BP_FETCHES.pop(nid, None)
+        raise
+    return done, result
+
+
 @app.get("/api/tunnels")
 @auth
 def tun_list():
@@ -4569,16 +4644,15 @@ def tun_list():
         if m:
             t.update(extra(m))
         out.append(t)
+    # Share one in-flight query per node across dashboard refreshes.
+    jobs = {e: bp_fetch(nodes[e]) for e in node_rows if e in nodes}
+    deadline = time.monotonic() + 30
     res = {}
-
-    def fetch(n):
-        res[n["id"]] = bp_node_list(n)
-
-    ths = [threading.Thread(target=fetch, args=(nodes[e],), daemon=True) for e in node_rows if e in nodes]
-    for th in ths:
-        th.start()
-    for th in ths:
-        th.join(30)
+    for e, (done, result) in jobs.items():
+        if done.wait(max(0, deadline - time.monotonic())):
+            res[e] = result[0]
+        else:
+            res[e] = (None, "پاسخ نود بیش از ۳۰ ثانیه طول کشید")
     for e, items in node_rows.items():
         n = nodes.get(e)
         nl, err = res.get(e, (None, "" if n else "نودِ این تانل از پنل حذف شده"))
@@ -4696,6 +4770,8 @@ NODE_JOBS = collections.OrderedDict()
 NODE_STATE = {}            # id نود → dict(ok, ts, err, up={نام اینباند: bool}, ver)
 NODE_DIRTY = set()         # اینباندهایی که اعمالشان روی نود نشد؛ بعد از وصل شدن نود دوباره امتحان می‌شود
 _NODE_CONN, _NODE_LK, _NODE_G = {}, {}, threading.Lock()
+_NODE_CHECKS = set()
+_BP_FETCHES = {}
 
 XRAY_NODE_INSTALL = r"""
 set -e
@@ -4927,8 +5003,10 @@ def node_probe(n):
             f"P=$(grep -m1 -o '\"port\": *[0-9]*' {path} 2>/dev/null | grep -o '[0-9]*$'); "
             f"if [ -n \"$P\" ]; then {qx} api statsquery -s=127.0.0.1:$P -pattern 'user>>>' -reset=true 2>/dev/null || echo '{{}}'; "
             f"else echo '{{}}'; fi; echo '@@O'; "
-            f"[ -n \"$P\" ] && {qx} api statsonlineiplist -s=127.0.0.1:$P -all 2>/dev/null; else echo 0; fi")
+            f"[ -n \"$P\" ] && {qx} api statsonlineiplist -s=127.0.0.1:$P -all 2>/dev/null || true; else echo 0; fi")
     rc, out, err = node_call(n, lambda s: s.run("\n".join(parts), timeout=45))
+    if rc or "@@V" not in out:
+        raise Err("پاسخ بررسی وضعیت نود ناقص است")
     chunks = out.split("@@I ")
     m = re.search(r"@@V\s*\n([^\n]*)", chunks[0])
     ver_line = m.group(1).strip() if m else ""
@@ -4970,17 +5048,38 @@ def node_cycle(n):
                 log.warning(w)
 
 
+def start_node_check(n):
+    nid = n["id"]
+    with _NODE_G:
+        if nid in _NODE_CHECKS:
+            web_count("node_skips")
+            return
+        _NODE_CHECKS.add(nid)
+
+    def run_check():
+        try:
+            node_cycle(n)
+        except Exception:
+            log.exception("node cycle %s", nid)
+        finally:
+            with _NODE_G:
+                _NODE_CHECKS.discard(nid)
+    try:
+        threading.Thread(target=run_check, daemon=True).start()
+    except Exception:
+        with _NODE_G:
+            _NODE_CHECKS.discard(nid)
+        raise
+
+
 def node_loop():
     time.sleep(3)
     for r in q("SELECT id FROM inbounds WHERE COALESCE(node_id,0)>0"):
-        NODE_DIRTY.add(r["id"])          # بعد از ری‌استارت پنل، همه‌ی اینباندهای نودها یک‌بار با دیتابیس هماهنگ می‌شوند
+        NODE_DIRTY.add(r["id"])
     while True:
         try:
-            ths = [threading.Thread(target=node_cycle, args=(n,), daemon=True) for n in q("SELECT * FROM nodes")]
-            for t in ths:
-                t.start()
-            for t in ths:
-                t.join(60)
+            for n in q("SELECT * FROM nodes"):
+                start_node_check(n)
         except Exception:
             log.exception("nodes")
         time.sleep(STATS_INTERVAL)
@@ -5169,11 +5268,18 @@ def node_update(nid):
 @auth
 def node_check(nid):
     n = q("SELECT * FROM nodes WHERE id=?", (nid,), True) or abort(404)
+    with _NODE_G:
+        if nid in _NODE_CHECKS:
+            return jsonify(error="بررسی این نود در حال انجام است"), 409
+        _NODE_CHECKS.add(nid)
     try:
         node_probe(n)
     except Err as e:
         NODE_STATE[nid] = dict(NODE_STATE.get(nid) or {}, ok=False, ts=now(), err=str(e)[:200], up={})
         raise
+    finally:
+        with _NODE_G:
+            _NODE_CHECKS.discard(nid)
     return jsonify(ok=True, node=ser_node(q("SELECT * FROM nodes WHERE id=?", (nid,), True)))
 
 
@@ -5198,6 +5304,7 @@ def node_delete(nid):
         warn = f"نود از پنل حذف شد ولی پاک‌سازی روی خود سرور انجام نشد ({e}). کلید «sepipanel» را از ~/.ssh/authorized_keys آن سرور دستی پاک کنید."
     node_drop(nid)
     NODE_STATE.pop(nid, None)
+    BP_NODE_CACHE.pop(nid, None)
     x("DELETE FROM nodes WHERE id=?", (nid,))
     return jsonify(ok=True, warn=warn)
 
@@ -5325,7 +5432,7 @@ def sys_api():
         mem=dict(total=mi.get("MemTotal", 0), avail=mi.get("MemAvailable", mi.get("MemFree", 0)),
                  swap_total=mi.get("SwapTotal", 0), swap_free=mi.get("SwapFree", 0)),
         disk=dict(total=du[0], used=du[1], free=du[2]), load=la, uptime=float(up[0]) if up else 0,
-        panel_up=time.time() - PROC_START,
+        panel_up=time.time() - PROC_START, health=health_snapshot(),
         panel=dict(rss=int(rss.group(1)) * 1024 if rss else 0, threads=int(thr.group(1)) if thr else 0),
         net=dict(rx=rx, tx=tx, wrx=wrx, wtx=wtx), ips=_ips(excl),
         wg=dict(up=len([r for r in ibs if r["name"] in ups]), total=len(ibs), clients=cs["n"], online=on, usage=cs["u"]),
@@ -7481,7 +7588,30 @@ function subModal(id){const c=S.clients.find(x=>x.id==id);const u=c.sub_url;
 /* ---------- وضعیت ---------- */
 let SY=null,SYV='srv',SHOWIP=false,STI=null;
 const dur=s=>{s=Math.floor(s||0);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d} روز و ${h} ساعت`:h?`${h} ساعت و ${m} دقیقه`:`${m} دقیقه`};
-async function staPoll(){try{SY=await api('/sys');staPaint()}catch(e){}}
+let staBusy=false;
+async function staPoll(){
+ if(staBusy||document.hidden)return;
+ staBusy=true;
+ try{SY=await api('/sys');staPaint()}
+ catch(e){const el=$('#sta');if(el)el.innerHTML='<div class="empty">دریافت وضعیت ناموفق بود. تلاش مجدد تا چند ثانیه دیگر…</div>'}
+ finally{staBusy=false}}
+function copyHealth(){
+ if(!SY||!SY.health)return;
+ const {health,panel,panel_up,disk}=SY;
+ copy(JSON.stringify({...health,rss_bytes:panel.rss,threads:panel.threads,uptime_s:Math.floor(panel_up),disk_free_bytes:disk.free},null,2))}
+function healthHTML(w){
+ if(!w)return '';
+ const cell=(k,v)=>`<div><small>${k}</small><b>${v}</b></div>`;
+ return `<div class="card"><div class="row"><div class="ch" style="margin:0">${ic('pulse')}سلامت پنل و ساب</div>
+ <button class="s" onclick="copyHealth()">کپی گزارش بدون اطلاعات کاربران</button></div>
+ <p class="mut sm">آمار از زمان اجرای پنل · HTTPS داخلی ${w.tls?'فعال':'غیرفعال'}</p>
+ <div class="kv">
+ ${cell('اتصال‌های فعال وب',w.active+' / '+w.limit)}${cell('اوج اتصال هم‌زمان',w.peak)}
+ ${cell('رد به دلیل تکمیل ظرفیت',w.rejected)}${cell('فایل‌های باز',w.open_files??'—')}
+ ${w.tls?cell('اتمام مهلت TLS',w.tls_timeouts)+cell('خطای اتصال TLS',w.tls_errors):''}
+ ${cell('پاسخ موفق ساب',w.sub_ok)}${cell('خطای سرور ساب (5xx)',w.sub_errors)}
+ ${cell('نود در حال بررسی',w.node_checks)}${cell('بررسی تکراری ردشده',w.node_skips)}
+ </div></div>`}
 function staStart(){staStop();if(SY)staPaint();staPoll();STI=setInterval(staPoll,5000)}
 function staStop(){if(STI){clearInterval(STI);STI=null}}
 function staHTML(){return '<div id="sta"><div class="empty">در حال بارگذاری…</div></div>'}
@@ -7507,6 +7637,7 @@ function staPaint(){const e=$('#sta'),y=SY;if(!e||!y)return;
  ${gauge('حافظه (RAM)',pc(mu,m.total),fmtB(mu),'از '+fmtB(m.total))}
  ${gauge('Swap',pc(sw,m.swap_total),m.swap_total?fmtB(sw):'—',m.swap_total?'از '+fmtB(m.swap_total):'فعال نیست')}
  ${gauge('دیسک',pc(y.disk.used,y.disk.total),fmtB(y.disk.used),`آزاد ${fmtB(y.disk.free)} از ${fmtB(y.disk.total)}`)}</div>
+ ${healthHTML(y.health)}
  <div class="card"><div class="row"><div class="ch" style="margin:0">${ic('pulse')}ترافیک و سرعت شبکه</div>
   <div class="seg"><button class="${wg?'':'on'}" onclick="SYV='srv';staPaint()">کل سرور</button><button class="${wg?'on':''}" onclick="SYV='wg';staPaint()">وایرگارد</button></div></div>
   <div class="pills"><span class="pl a">↓ ${ld}: ${sp(ls[D])}</span><span class="pl b2">↑ ${lu}: ${sp(ls[U])}</span></div>
@@ -7599,7 +7730,7 @@ function savePanel(){act(()=>api('/panel','PUT',{domain:$('#p_dom').value,port:$
 async function restartPanel(){if(!confirm('پنل ری‌استارت می‌شود و به آدرس جدید می‌روید. ادامه؟'))return;try{const r=await api('/panel/restart','POST');toast('در حال ری‌استارت…');setTimeout(()=>{location.href=r.url},3500)}catch(e){toast(e.message,1)}}
 function issueCert(){toast('در حال گرفتن گواهی… (تا ۲ دقیقه)');act(()=>api('/panel/cert','POST',{domain:$('#p_dom').value,email:$('#p_mail').value}),'گواهی ساخته شد؛ پنل را ری‌استارت کنید')}
 async function saveAcct(){try{await api('/panel/account','POST',{current:$('#a_cur').value,user:$('#a_user').value,password:$('#a_new').value});toast('ذخیره شد');$('#a_cur').value='';$('#a_new').value='';await load()}catch(e){toast(e.message,1)}}
-load();setInterval(()=>{if(S&&TAB!=='set'&&!document.querySelector('.ov')&&TAB!=='sta'&&document.activeElement!==$('#cq'))load()},20000);
+load();setInterval(()=>{if(S&&!document.hidden&&TAB!=='set'&&!document.querySelector('.ov')&&TAB!=='tun'&&TAB!=='sta'&&document.activeElement!==$('#cq'))load()},20000);
 </script></body></html>"""
 
 
@@ -7701,6 +7832,62 @@ def cli(args):
 
 
 # ------------------------------ اجرا ------------------------------
+
+class PanelHandler(WSGIRequestHandler):
+    def log_request(self, code="-", size="-"):
+        # Request paths contain the secret admin prefix or the subscription token.
+        self.log("info", "HTTP %s", code)
+
+
+class PanelServer(ThreadedWSGIServer):
+    """Keep TLS negotiation out of the accept loop. Bound active connections."""
+    def __init__(self, host, port, application, tls):
+        ctx = None
+        if tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(*tls)
+        self._slots = threading.BoundedSemaphore(WEB_LIMIT)
+        super().__init__(host, port, application, handler=PanelHandler, ssl_context=None)
+        self.ssl_context = ctx  # Werkzeug uses this for wsgi.url_scheme
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            web_count("rejected")
+            self.shutdown_request(request)
+            return
+        with WEB_LOCK:
+            WEB["active"] += 1
+            WEB["peak"] = max(WEB["peak"], WEB["active"])
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._release()
+            raise
+
+    def _release(self):
+        with WEB_LOCK:
+            WEB["active"] -= 1
+        self._slots.release()
+
+    def process_request_thread(self, request, client_address):
+        try:
+            try:
+                if self.ssl_context is not None:
+                    request.settimeout(TLS_TIMEOUT)
+                    request = self.ssl_context.wrap_socket(
+                        request, server_side=True, do_handshake_on_connect=False)
+                    request.do_handshake()
+                request.settimeout(30)
+            except OSError as exc:
+                if self.ssl_context is not None:
+                    web_count("tls_timeouts" if isinstance(exc, socket.timeout) else "tls_errors")
+                request.close()
+                return
+            super().process_request_thread(request, client_address)
+        finally:
+            self._release()
+
+
 def main():
     if "--cli" in sys.argv:
         sys.exit(cli(sys.argv[sys.argv.index("--cli") + 1:]))
@@ -7724,8 +7911,9 @@ def main():
     threading.Thread(target=sys_loop, daemon=True).start()
     threading.Thread(target=node_loop, daemon=True).start()
     threading.Thread(target=update_loop, daemon=True).start()
-    log.info("SepiPanel روی %s://%s:%s/%s", "https" if tls else "http", PANEL_HOST, c["port"], c["path"])
-    app.run(host=PANEL_HOST, port=c["port"], threaded=True, ssl_context=tls)
+    log.info("SepiPanel %s on %s://%s:%s", PANEL_VERSION, "https" if tls else "http", PANEL_HOST, c["port"])
+    with PanelServer(PANEL_HOST, c["port"], app, tls) as server:
+        server.serve_forever()
 
 
 if __name__ == "__main__":

@@ -85,24 +85,47 @@ if [ -f "$DIR/sepipanel.py" ]; then
   OLD_PORT="$(grep -m1 '^PANEL_PORT' "$DIR/sepipanel.py" | sed -E 's/^PANEL_PORT[^0-9]*([0-9]+).*/\1/')"
   [ -n "${OLD_PORT:-}" ] && [ -z "${PORT_SET:-}" ] && PORT="${OLD_PORT}"
 fi
-curl -fsSL "$RAW" -o "$DIR/sepipanel.py.new"
-mv "$DIR/sepipanel.py.new" "$DIR/sepipanel.py"
-chmod 600 "$DIR/sepipanel.py"
-
-# دستور ترمینال: sepipanel
-curl -fsSL "https://raw.githubusercontent.com/${REPO}/${BRANCH}/sepipanel.sh" -o /usr/local/bin/sepipanel
-chmod +x /usr/local/bin/sepipanel
-echo "${REPO} ${BRANCH}" > "$DIR/.repo"
+# Stage both files before replacing a working installation.
+stage=$(mktemp -d "$DIR/.update.XXXXXXXX")
+menu=$(mktemp /usr/local/bin/.sepipanel.XXXXXXXX)
+trap 'rm -rf -- "$stage"; rm -f -- "$menu"' EXIT
+curl -fsSL --max-time 120 "$RAW" -o "$stage/sepipanel.py"
+curl -fsSL --max-time 90 "https://raw.githubusercontent.com/${REPO}/${BRANCH}/sepipanel.sh" -o "$menu"
+bash -n "$menu"
+grep -q '^backup_db()' "$menu"
+grep -q '^def main()' "$stage/sepipanel.py"
 FRESH=0; [ -z "$OLD_PASS" ] && FRESH=1
-
-# رمز تصادفی (در آپدیت رمز قبلی حفظ می‌شود)
 if [ -n "$OLD_PASS" ] && [ "$OLD_PASS" != "ChangeMe-123" ]; then
   PASS="$OLD_PASS"
 else
-  PASS="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 16)"
+  PASS="$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
 fi
-sed -i -E "s|^ADMIN_PASS[[:space:]]*=.*|ADMIN_PASS     = \"${PASS}\"|" "$DIR/sepipanel.py"
-sed -i -E "s|^PANEL_PORT[[:space:]]*=.*|PANEL_PORT     = ${PORT}|" "$DIR/sepipanel.py"
+PANEL_PASSWORD="$PASS" /usr/bin/python3 - "$stage/sepipanel.py" "$PORT" <<'PYEOF'
+import json, os, re, sys
+from pathlib import Path
+from werkzeug.serving import ThreadedWSGIServer
+from flask import Flask
+if not hasattr(Flask, "get"):
+    sys.exit("SepiPanel requires Flask 2.0+")
+path, port = Path(sys.argv[1]), int(sys.argv[2])
+if not 1 <= port <= 65535:
+    sys.exit("Invalid panel port")
+source = path.read_text(encoding="utf-8")
+for key, value in (("ADMIN_PASS", json.dumps(os.environ["PANEL_PASSWORD"])), ("PANEL_PORT", str(port))):
+    source, count = re.subn("^" + key + r"[ \t]*=.*$", lambda m: f"{key}     = {value}", source, flags=re.M)
+    if count != 1:
+        sys.exit("Invalid panel source")
+compile(source, str(path), "exec")
+path.write_text(source, encoding="utf-8")
+PYEOF
+chmod 600 "$stage/sepipanel.py"
+chmod 755 "$menu"
+if [ -f "$DIR/sepipanel.db" ]; then
+  bash "$menu" backup
+fi
+mv -f "$stage/sepipanel.py" "$DIR/sepipanel.py"
+mv -f "$menu" /usr/local/bin/sepipanel
+echo "${REPO} ${BRANCH}" > "$DIR/.repo"
 
 echo ">> ساخت سرویس systemd..."
 cat > "$SVC" <<UNIT

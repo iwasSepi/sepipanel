@@ -111,14 +111,81 @@ reset_security() {
   cli reset && restart_svc && { echo; cli info; }
 }
 
-backup_db() {
-  mkdir -p /root/sepipanel-backups
-  f="/root/sepipanel-backups/sepipanel-$(date +%F-%H%M%S).db"
-  python3 - "$DIR/sepipanel.db" "$f" <<'PYEOF'
-import sqlite3, sys
-s = sqlite3.connect(sys.argv[1]); d = sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()
+doctor() {
+  systemctl show "$SVC" -p ActiveState -p SubState -p NRestarts -p TasksCurrent -p TasksMax -p MemoryCurrent -p LimitNOFILE
+  python3 - "$DIR" <<'PYEOF'
+import ast, os, socket, sqlite3, ssl, sys, time
+from pathlib import Path
+
+root = Path(sys.argv[1])
+try:
+    tree = ast.parse((root / "sepipanel.py").read_text(encoding="utf-8"))
+    defaults = {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body
+                if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+                and n.targets[0].id in ("PANEL_PORT", "PANEL_VERSION")}
+    db = sqlite3.connect((root / "sepipanel.db").as_uri() + "?mode=ro", uri=True, timeout=2)
+    try:
+        cfg = dict(db.execute("SELECT k,v FROM settings WHERE k IN ('panel_port','tls_cert','tls_key','panel_domain')"))
+    finally:
+        db.close()
+    port = int(cfg.get("panel_port") or defaults["PANEL_PORT"])
+    tls = all(os.path.isfile(cfg.get(k) or "") for k in ("tls_cert", "tls_key"))
+except Exception as exc:
+    sys.exit("Cannot read local settings: " + type(exc).__name__)
+print("Version:", defaults.get("PANEL_VERSION"), "Internal TLS:", tls)
+print("Local HTTP 404 is expected for this dummy subscription.")
+phase = "TCP"
+start = time.monotonic()
+try:
+    with socket.create_connection(("127.0.0.1", port), timeout=4) as raw:
+        conn = raw
+        if tls:
+            phase = "TLS"
+            # Only a loopback liveness check. Never send credentials or follow redirects.
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            conn = ctx.wrap_socket(raw, server_hostname=cfg.get("panel_domain") or "localhost")
+        with conn:
+            phase = "HTTP"
+            conn.sendall(b"GET /sub/diagnostic-no-user HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            with conn.makefile("rb") as stream:
+                fields = stream.readline(128).split()
+            status = fields[1].decode("ascii") if len(fields)>1 and fields[1].isdigit() else "invalid"
+            print("HTTP", status, "%.3fs" % (time.monotonic() - start))
+            sys.exit(0 if status == "404" else 1)
+except Exception as exc:
+    sys.exit(phase + " failed: " + type(exc).__name__)
 PYEOF
-  chmod 600 "$f"; ok "Backup saved: $f"
+}
+
+backup_db() {
+  python3 - "$DIR/sepipanel.db" /root/sepipanel-backups <<'PYEOF'
+import os, sqlite3, sys, tempfile, time
+from contextlib import closing
+from pathlib import Path
+
+source, folder = map(Path, sys.argv[1:])
+folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+deadline = time.monotonic() + 120
+def progress(status, remaining, total):
+    if time.monotonic() > deadline:
+        raise TimeoutError("Database backup timed out")
+
+with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+    db.execute("SELECT 1 FROM settings LIMIT 1")
+    fd, dest = tempfile.mkstemp(dir=str(folder), prefix=time.strftime("sepipanel-%Y%m%d-%H%M%S-"), suffix=".db")
+    os.close(fd)
+    try:
+        with closing(sqlite3.connect(dest)) as copy:
+            db.backup(copy, pages=256, progress=progress)
+            if copy.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise RuntimeError("Backup failed quick_check")
+    except BaseException:
+        os.unlink(dest)
+        raise
+print("Verified backup:", dest)
+PYEOF
 }
 
 restore_db() {
@@ -151,7 +218,10 @@ do_update() {
   [ -z "$r" ] && { err "Repo info not found ($DIR/.repo)."; return; }
   set -- $r
   echo "Updating from github.com/$1 ($2) ..."
-  REPO="$1" BRANCH="$2" bash <(curl -fsSL "https://raw.githubusercontent.com/$1/$2/install.sh")
+  local installer
+  installer=$(curl -fsSL --max-time 90 "https://raw.githubusercontent.com/$1/$2/install.sh") || return 1
+  [ -n "$installer" ] && bash -n -c "$installer" || return 1
+  REPO="$1" BRANCH="$2" bash -c "$installer"
 }
 
 do_uninstall() {
@@ -181,6 +251,7 @@ menu() {
     echo " 13) Backup database       14) Restore database"
     echo " 15) Enable BBR            16) Open firewall port"
     echo " 17) Update panel          18) Uninstall"
+    echo " 19) Diagnose local web service"
     echo "  0) Exit"
     echo "${B}=======================================${N}"
     case "$(ask 'Select: ')" in
@@ -202,6 +273,7 @@ menu() {
       16) open_ports; pause ;;
       17) do_update; pause ;;
       18) do_uninstall ;;
+      19) doctor; pause ;;
       0) exit 0 ;;
     esac
   done
@@ -210,6 +282,7 @@ menu() {
 case "${1:-menu}" in
   menu)      menu ;;
   info)      show_info ;;
+  doctor)    doctor ;;
   start)     systemctl start $SVC && ok "Started." ;;
   stop)      systemctl stop $SVC && ok "Stopped." ;;
   restart)   restart_svc ;;
@@ -219,5 +292,5 @@ case "${1:-menu}" in
   uninstall) do_uninstall ;;
   backup)    backup_db ;;
   reset)     reset_security ;;
-  *) echo "Usage: sepipanel [info|start|stop|restart|status|log|update|backup|reset|uninstall]" ;;
+  *) echo "Usage: sepipanel [info|doctor|start|stop|restart|status|log|update|backup|reset|uninstall]" ;;
 esac
