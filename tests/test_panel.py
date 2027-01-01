@@ -153,6 +153,139 @@ class PanelTests(unittest.TestCase):
     def test_version(self):
         p = self.p
         self.assertEqual(p.PANEL_VERSION, (ROOT / "VERSION").read_text().strip())
-        with patch.object(p.urllib.request, "urlopen", return_value=io.BytesIO(b"1.2.1\n")):
+        with patch.object(p.urllib.request, "urlopen", return_value=io.BytesIO(b"1.3.1\n")):
             p.check_update()
             self.assertTrue(p.update_info()["available"])
+
+    def session_client(self, admin=None):
+        client = self.p.app.test_client()
+        with client.session_transaction() as sess:
+            sess.update(u=1, v="0", role="admin" if admin else "super", aid=admin, av="A")
+        return client
+
+    def test_bulk_is_atomic_and_preserves_manual_disable(self):
+        p = self.p
+        ids = [p.x("INSERT INTO clients(name,token,limit_bytes,down_bytes,enabled,reason) VALUES (?,?,?,?,?,?)",
+                   (name, name, 10*1024**3, used*1024**3, 0, why))
+               for name, used, why in (("first", 2, "disabled"), ("second", 10, "limit"))]
+        cl = self.session_client()
+        def apply(action, amount):
+            return cl.post("/private-test/api/clients/bulk", json=dict(ids=ids, action=action, amount=amount),
+                           headers={"X-Requested-With": "sepipanel"})
+        self.assertEqual(apply("set", 5).status_code, 400)
+        self.assertEqual(p.q("SELECT limit_bytes FROM clients WHERE id=?", (ids[0],), True)[0], 10*1024**3)
+        self.assertEqual(apply("add", 2).status_code, 200)
+        rows = p.q("SELECT enabled, limit_bytes FROM clients WHERE id IN (?,?) ORDER BY id", ids)
+        self.assertEqual([tuple(r) for r in rows], [(0, 12*1024**3), (1, 12*1024**3)])
+        self.assertEqual(apply("renew", 7).status_code, 400)
+        for i in ids:
+            p.x("UPDATE clients SET expiry=? WHERE id=?", (p.now()-86400, i))
+        before = p.now()
+        self.assertEqual(apply("renew", 3).status_code, 200)
+        self.assertGreaterEqual(p.q("SELECT expiry FROM clients WHERE id=?", (ids[1],), True)[0], before+3*86400)
+        self.assertEqual(apply("disable", "").status_code, 200)
+        self.assertEqual(apply("enable", "").status_code, 200)
+        ids.append(ids[0])
+        self.assertEqual(apply("add", 1).status_code, 400)
+
+    def test_reseller_scope(self):
+        p = self.p
+        aid = p.x("INSERT INTO admins(username,pass_hash,ver) VALUES('seller','unused','A')")
+        cid = p.x("INSERT INTO clients(name,token,owner_id) VALUES('mine','mine',?)", (aid,))
+        cl = self.session_client(aid)
+        params = dict(ids=[cid, 1], action="disable")
+        url = "/private-test/api/clients/bulk"
+        headers = {"X-Requested-With": "sepipanel"}
+        self.assertEqual(cl.post(url, json=params).status_code, 400)
+        self.assertEqual(cl.post(url, json=params, headers=headers).status_code, 404)
+        self.assertEqual(p.q("SELECT enabled FROM clients WHERE id=?", (cid,), True)[0], 1)
+        params["ids"] = [cid]
+        self.assertEqual(cl.post(url, json=params, headers=headers).status_code, 200)
+        self.assertEqual(cl.get("/private-test/api/dashboard").status_code, 403)
+        self.assertEqual(cl.put("/private-test/api/backup/schedule", headers=headers, json={}).status_code, 403)
+
+    def test_dashboard_windows_and_resets(self):
+        p = self.p
+        cl = self.session_client()
+        stamp = p.now()
+        p.record_traffic(stamp, (100, 60), (stamp-60, (10, 90)))
+        for days, count in [(1, 48), (7, 56), (30, 60)]:
+            res = cl.get("/private-test/api/dashboard?days="+str(days)).get_json()
+            self.assertEqual(res["count"], count)
+            self.assertEqual(res["samples"][-1]["rx"], 90)
+            self.assertEqual(res["samples"][-1]["tx"], 0)
+            self.assertEqual(res["samples"][-1]["bucket"], count-1)
+        self.assertEqual(cl.get("/private-test/api/dashboard?days=2").status_code, 400)
+        probe = cl.get("/sub/diagnostic-no-user")
+        self.assertEqual(probe.status_code, 404)
+        self.assertEqual(probe.headers.get("X-Sepi-Probe"), "ok")
+
+    def test_schedule_and_retention(self):
+        import sqlite3
+        p = self.p
+        cl = self.session_client()
+        url = "/private-test/api/backup/schedule"
+        for hour, keep, status in [("25:00", 1, 400), ("00:00", 0, 400), ("00:00", 2, 200)]:
+            res = cl.put(url, headers={"X-Requested-With": "sepipanel"},
+                         json=dict(mode="weekly", hour=hour, keep=keep))
+            self.assertEqual(res.status_code, status)
+        cfg = p.backup_config()
+        self.assertTrue(p.backup_due(cfg, p.now()))
+        cfg["last"] = p.now()
+        self.assertFalse(p.backup_due(cfg, p.now()+86400))
+        self.assertTrue(p.backup_due(cfg, p.now()+8*86400))
+        root = self.folder / "backups"
+        root.mkdir()
+        manual = root / "manual.db"
+        manual.touch()
+        with patch.object(p, "BACKUP_DIR", str(root)):
+            for _ in range(3):
+                p.scheduled_backup(2)
+        self.assertTrue(manual.exists())
+        copies = list(root.glob("sepipanel-auto-*.db"))
+        self.assertEqual(len(copies), 2)
+        for copy in copies:
+            self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+            db = sqlite3.connect(str(copy))
+            try:
+                self.assertEqual(db.execute("PRAGMA quick_check").fetchone(), ("ok",))
+                self.assertEqual(db.execute("SELECT name FROM clients WHERE token='test-token'").fetchone(), ("test",))
+            finally:
+                db.close()
+
+    def test_node_telemetry(self):
+        class Session:
+            def run(self, cmd, timeout):
+                return 0, "cpu 20 0 20 60 0 0 0 0\nMemTotal: 1000 kB\nMemAvailable: 300 kB", ""
+        metrics = self.p.node_metrics(Session(), (50, 30))
+        self.assertEqual(metrics["ram"], 70)
+        self.assertEqual(metrics["cpu"], 40)
+        self.assertGreaterEqual(metrics["latency"], 0)
+        values = dict(name="fixture", country="de", address="node.example")
+        self.assertEqual(self.p.node_parse(values)["country"], "DE")
+        with self.assertRaises(self.p.Err):
+            self.p.node_parse(dict(values, country="1234"))
+
+
+    def test_bulk_sync_once_and_report_post_commit_failure(self):
+        p = self.p
+        iid = p.x("INSERT INTO inbounds(name,port,address4) VALUES('fixture',12345,'10.10.0.1/24')")
+        ids = []
+        for name in ("batch-a", "batch-b"):
+            cid = p.x("INSERT INTO clients(name,token,expiry) VALUES(?,?,?)", (name,name,p.now()+3600))
+            ids.append(cid)
+            p.x("INSERT INTO client_inbound(client_id,inbound_id) VALUES(?,?)", (cid,iid))
+        cl = self.session_client()
+        def change(action):
+            return cl.post("/private-test/api/clients/bulk", headers={"X-Requested-With": "sepipanel"},
+                           json={"ids": ids, "action": action, "amount": 3}).get_json()
+        with patch.object(p, "apply_inbound", side_effect=OSError) as sync:
+            self.assertFalse(change("renew")["warn"])
+            sync.assert_not_called()
+            with self.assertLogs("sepipanel", level="ERROR"):
+                result = change("disable")
+            self.assertTrue(result["ok"])
+            self.assertIn(str(iid), result["warn"])
+            sync.assert_called_once_with(iid)
+        self.assertEqual(p.q("SELECT SUM(enabled) FROM clients WHERE id IN (?,?)", ids, True)[0], 0)
+
