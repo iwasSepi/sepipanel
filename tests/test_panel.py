@@ -284,7 +284,9 @@ class PanelTests(unittest.TestCase):
             sync.assert_not_called()
             with self.assertLogs("sepipanel", level="ERROR"):
                 result = change("disable")
-            self.assertTrue(result["ok"])
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["partial"])
+            self.assertFalse(result["applied"])
             self.assertIn(str(iid), result["warn"])
             sync.assert_called_once_with(iid)
         self.assertEqual(p.q("SELECT SUM(enabled) FROM clients WHERE id IN (?,?)", ids, True)[0], 0)

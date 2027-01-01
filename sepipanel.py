@@ -19,6 +19,7 @@ SepiPanel — پنل مدیریت WireGuard (تک‌فایل)
 """
 import uuid, urllib.request, zipfile, tempfile, string, os, re, io, sys, json, time, html, base64, secrets, sqlite3, hmac, hashlib, shutil, socket, ssl, ipaddress, subprocess, threading, logging, collections, platform, shlex
 from urllib.parse import quote, urlsplit
+import http.client
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from functools import wraps
@@ -41,7 +42,7 @@ AWG_DIR        = "/etc/amnezia/amneziawg"   # اینباندهای AmneziaWG
 DB_PATH        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sepipanel.db")
 STATS_INTERVAL = 15                      # ثانیه
 PUBLIC_URL     = ""                      # مثلا https://panel.example.com ؛ خالی = خودکار
-PANEL_VERSION  = "1.4.1"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
+PANEL_VERSION  = "1.5.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
 DEFAULT_REPO   = "iwasSepi/sepipanel"
 # ==========================================================================
 
@@ -188,6 +189,16 @@ def transaction():
             raise
 
 
+_db.executescript("""
+CREATE TABLE IF NOT EXISTS xray_ports(
+  inbound_id INTEGER PRIMARY KEY REFERENCES inbounds(id) ON DELETE CASCADE,
+  node_id INTEGER NOT NULL, port INTEGER NOT NULL, UNIQUE(node_id,port));
+CREATE TABLE IF NOT EXISTS panel_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, category TEXT NOT NULL,
+  subject INTEGER NOT NULL, code TEXT NOT NULL, severity TEXT NOT NULL, pending INTEGER DEFAULT 0);
+""")
+
+
 def q(sql, a=(), one=False):
     with LOCK:
         rows = _db.execute(sql, a).fetchall()
@@ -280,7 +291,8 @@ def detect_iface():
 
 def obf_of(ib):
     try:
-        return json.loads(ib["obf"]) if ib["obf"] else {}
+        value = json.loads(ib["obf"]) if ib["obf"] else {}
+        return value if isinstance(value,dict) else {}
     except Exception:
         return {}
 
@@ -510,12 +522,13 @@ def ovpn_of(ib):
         o = json.loads(ib["ovpn"]) if ib["ovpn"] else {}
     except Exception:
         o = {}
-    return {**OVPN_DEFAULT, **o}
+    return {**OVPN_DEFAULT, **(o if isinstance(o,dict) else {})}
 
 
 def pki_of(ib):
     try:
-        return json.loads(ib["pki"]) if ib["pki"] else {}
+        value = json.loads(ib["pki"]) if ib["pki"] else {}
+        return value if isinstance(value,dict) else {}
     except Exception:
         return {}
 
@@ -691,6 +704,9 @@ def parse_inbound(d, cur=None):
     nid = _ib_node(d, cur) if proto in ("vless", "ss", "trojan") else 0        # نود فقط برای VLESS/Shadowsocks/Trojan (Xray) معنی دارد
     o = _parse_inbound_core(d, cur)
     o["node_id"] = nid
+    _reserve_existing()
+    if "tcp" in ib_nets(o) and o["port"] in _api_ports(nid):
+        raise Err("پورت انتخابی برای ارتباط داخلی Xray رزرو شده است")
     return o
 
 
@@ -1052,7 +1068,7 @@ def xcfg_of(ib):
         o = json.loads(ib["xcfg"]) if ib["xcfg"] else {}
     except Exception:
         o = {}
-    return {**XRAY_DEFAULT, **o}
+    return {**XRAY_DEFAULT, **(o if isinstance(o,dict) else {})}
 
 
 def gen_short_id():
@@ -1148,12 +1164,52 @@ def xray_up(ib):
     return run(["systemctl", "is-active", "--quiet", xray_unit(ib)], timeout=8)[0] == 0
 
 
+def _api_ports(nid):
+    return {r[0] for r in q("SELECT port FROM xray_ports WHERE node_id=?", (nid,))}
+
+
 def xray_api_port(ib):
-    used = {r["port"] for r in q("SELECT port FROM inbounds")}
-    p = 31000 + int(ib["id"])
-    while p in used:
-        p += 1000
-    return p
+    # Keep reservations stable even when another inbound is added or removed.
+    iid = int(ib["id"])
+    with LOCK:
+        row = q("SELECT port FROM xray_ports WHERE inbound_id=?", (iid,), True)
+        if row:
+            return row[0]
+        current = q("SELECT * FROM inbounds WHERE id=?", (iid,), True)
+        if not current or not is_vless(current):
+            raise Err("اینباند Xray موجود نیست")
+        nid = ib_node(current)
+        used = _api_ports(nid)
+        used.update(r[0] for r in q("SELECT port FROM inbounds WHERE COALESCE(node_id,0)=?", (nid,)))
+        if not nid:
+            used.update([RUN["port"], panel_cfg()["port"]])
+            for tor in q("SELECT port FROM tor_locs"):
+                used.update((tor[0], tor[0]+1))
+        old = 0
+        if not nid:
+            try:
+                old = int(json.loads(_read(xray_path(current)) or "{}")["inbounds"][0]["port"])
+            except (ValueError, IndexError, TypeError, KeyError):
+                pass
+        seed = 31000 + iid
+        legacy = {r[0] for r in q("SELECT port FROM inbounds")}
+        while seed in legacy and seed <= 65535:
+            seed += 1000
+        for port in (old, seed):
+            if 1024 <= port <= 65535 and port not in used:
+                break
+        else:
+            port = next((p for p in range(31000, 65536) if p not in used), None)
+        if port is None:
+            raise Err("پورت داخلی آزاد برای Xray پیدا نشد")
+        x("INSERT INTO xray_ports(inbound_id,node_id,port) VALUES(?,?,?)", (iid,nid,port))
+        return port
+
+
+def _reserve_existing():
+    for row in q("SELECT id FROM inbounds WHERE proto IN ('vless','ss','trojan') AND id NOT IN "
+                 "(SELECT inbound_id FROM xray_ports) ORDER BY id"):
+        xray_api_port(row)
 
 
 def xray_net(ib):
@@ -1708,6 +1764,7 @@ def tor_alloc_port(cc):
     used.add(num(setting("panel_port"), PANEL_PORT, 1, 65535, "پورت پنل"))
     for r in q("SELECT port FROM tor_locs"):
         used |= {r["port"], r["port"] + 1}
+    used.update(_api_ports(0))
     p = tor_ports(cc)[0]
     for _ in range(3000):
         if p not in used and p + 1 not in used and _bindable(p) and _bindable(p + 1):
@@ -2351,8 +2408,7 @@ def apply_vless(ib, restart=False):
         return apply_vless_remote(ib, restart)
     name = ib["name"]
     if not ib["enabled"]:
-        teardown(ib)
-        return ""
+        return teardown(ib) or ""
     e = ensure_xray()
     if e:
         return f"{name}: {e}"
@@ -2419,7 +2475,8 @@ def vless_teardown(ib):
         xray_fw(ib, False)
     except Exception:
         pass
-    run(["systemctl", "disable", "--now", xray_unit(ib)], timeout=30)
+    if run(["systemctl", "disable", "--now", xray_unit(ib)], timeout=30)[0] and iface_up(ib):
+        return "توقف سرویس تأیید نشد"
     try:
         os.remove(xray_path(ib))
     except OSError:
@@ -2784,8 +2841,7 @@ def ovpn_status(ib):
 def apply_ovpn(ib, restart=False):
     name = ib["name"]
     if not ib["enabled"]:
-        teardown(ib)
-        return ""
+        return teardown(ib) or ""
     e = ensure_ovpn_pkgs()
     if e:
         return f"{name}: {e}"
@@ -2828,7 +2884,8 @@ def ovpn_teardown(ib):
         ovpn_fw(ib, False)
     except Exception:
         pass
-    run(["systemctl", "disable", "--now", ovpn_unit(ib)], timeout=30)
+    if run(["systemctl", "disable", "--now", ovpn_unit(ib)], timeout=30)[0] and iface_up(ib):
+        return "توقف سرویس تأیید نشد"
     for p in (ovpn_conf_path(ib), f"{OVPN_RUN}/status-{ib['name']}.log"):
         try:
             os.remove(p)
@@ -3000,8 +3057,7 @@ def l2tp_summary(ib):
 def apply_l2tp(ib, restart=False):
     name = ib["name"]
     if not ib["enabled"]:
-        teardown(ib)
-        return ""
+        return teardown(ib) or ""
     e = ensure_l2tp_pkgs()
     if e:
         return f"{name}: {e}"
@@ -3074,7 +3130,8 @@ def l2tp_teardown(ib):
     write_block(F["ipsec_secrets"], "")
     if write_block(F["ipsec_conf"], ""):
         run(["ipsec", "reload"], timeout=10)
-    run(["systemctl", "disable", "--now", "xl2tpd"], timeout=20)
+    if run(["systemctl", "disable", "--now", "xl2tpd"], timeout=20)[0] and iface_up(ib):
+        return "توقف سرویس تأیید نشد"
 
 
 def collect_l2tp_stats():
@@ -3124,10 +3181,9 @@ def teardown(ib):
         return vless_teardown(ib)
     p = conf_path(ib)
     if iface_up(ib):
-        if os.path.exists(p):
-            run([tools(ib)[1], "down", p])
-        else:
-            run(["ip", "link", "del", ib["name"]])
+        cmd = [tools(ib)[1], "down", p] if os.path.exists(p) else ["ip","link","del",ib["name"]]
+        if run(cmd)[0] and iface_up(ib):
+            return "توقف رابط شبکه تأیید نشد"
     run(["systemctl", "disable", svc(ib)])
     try:
         os.remove(p)
@@ -3146,6 +3202,19 @@ def write_conf(ib):
 
 
 def apply_inbound(iid, restart=False):
+    try:
+        result = _apply_inbound(iid, restart)
+        if result:
+            event("inbound",iid,"sync","warn")
+        return result
+    except Exception:
+        event("inbound",iid,"sync","error")
+        raise
+    finally:
+        _invalidate_probe()
+
+
+def _apply_inbound(iid, restart=False):
     """برمی‌گرداند: رشته‌ی خطا یا ''"""
     with APPLY_LOCK:
         ib = q("SELECT * FROM inbounds WHERE id=?", (iid,), True)
@@ -3160,8 +3229,7 @@ def apply_inbound(iid, restart=False):
             return apply_vless(ib, restart)
         wg, wgq = tools(ib)
         if not ib["enabled"]:
-            teardown(ib)
-            return ""
+            return teardown(ib) or ""
         up = iface_up(ib)
         if up and restart and os.path.exists(conf_path(ib)):
             run([wgq, "down", conf_path(ib)])
@@ -3897,6 +3965,7 @@ def on_exc(e):
             return jsonify(error={404: "پیدا نشد (یا مال حساب شما نیست)", 405: "متد نامعتبر"}.get(e.code, e.name)), e.code
         return e
     log.exception("unhandled")
+    event("panel",0,"internal","error")
     return jsonify(error="خطای داخلی پنل، گزارش سرویس را بررسی کنید"), 500
 
 
@@ -3915,7 +3984,7 @@ def ser_inbound(r, ups):
     d["xcfg"] = xcfg_of(r) if is_vless(r) else {}
     d["net"] = "+".join(xray_nets(r)) if is_vless(r) else ""
     d["obf"] = obf_of(r); d["awg"] = is_awg(r); d["obf_enabled"] = 1 if is_awg(r) else 0
-    d["up"] = r["name"] in ups
+    d["up"] = bool(r["enabled"] and r["name"] in ups)
     d["clients"] = q("SELECT COUNT(*) n FROM client_inbound WHERE inbound_id=?", (r["id"],), True)["n"]
     return d
 
@@ -3959,7 +4028,9 @@ def ser_client(c, links=None, inbounds=None, base=None):
             d["custom_sub_url"] = d["sub_url"] + "/custom"
             d["custom_sub_flat_url"] = d["custom_sub_url"] + "?format=flat"
             break
-    d["online"] = any(l["last_hs"] and now() - l["last_hs"] < 180 for l in links)
+    d["online"] = d["state"] == "active" and any(
+        l["last_hs"] and 0 <= now() - l["last_hs"] < 180 and inbounds.get(l["inbound_id"])
+        and inbounds[l["inbound_id"]]["enabled"] for l in links)
     d["links"] = [dict(inbound_id=l["inbound_id"], ib_name=l["ib_name"], ip4=l["ip4"], ip6=l["ip6"],
                        allowed_ips=l["allowed_ips"], keepalive=l["keepalive"], dns=l["dns"], mtu=l["mtu"],
                        extra_allowed=l["extra_allowed"], last_hs=l["last_hs"], endpoint=l["endpoint"],
@@ -4146,6 +4217,8 @@ def check_cert():
         return
     files = tls_files()
     if not files:
+        if setting("tls_cert") or setting("tls_key"):
+            event("panel",0,"tls","error",False)
         return
     try:
         stamp = _tls_stamp(files)
@@ -4158,6 +4231,7 @@ def check_cert():
         server.tls_stamp = stamp
         log.info("renewed panel certificate loaded")
     except (OSError, ValueError):
+        event("panel",0,"tls","error",False)
         log.warning("could not refresh TLS, keeping the current certificate")
 
 
@@ -4200,6 +4274,16 @@ def guard():
 
 @app.after_request
 def sec_headers(r):
+    if request.path.startswith("/api/") and request.method != "GET" and 200 <= r.status_code < 300 and r.is_json:
+        data = r.get_json(silent=True)
+        if isinstance(data, dict) and data.get("ok") is True and data.get("warn"):
+            # The durable operation succeeded. Do not prompt API clients to create it a second time.
+            data.update(ok=False, partial=True, applied=False, status="partial")
+            r.set_data(app.json.dumps(data) if hasattr(app,"json") else json.dumps(data))
+            r.status_code = 202
+            event("api",0,"partial","warn")
+    if getattr(g, "sub_skipped", 0):
+        r.headers["X-Sepi-Skipped"] = str(g.sub_skipped)
     if request.endpoint == "sub" and r.status_code == 404 and request.path == "/sub/diagnostic-no-user":
         r.headers["X-Sepi-Probe"] = "ok"
         r.headers["Cache-Control"] = "no-store"
@@ -4228,6 +4312,9 @@ def sec_headers(r):
 def panel_save():
     d = body()
     port = num(d.get("port"), PANEL_PORT, 1, 65535, "پورت پنل")
+    _reserve_existing()
+    if port != RUN["port"] and port in _api_ports(0):
+        raise Err("پورت برای ارتباط داخلی Xray رزرو شده است")
     if port != RUN["port"] and any("tcp" in ib_nets(r) for r in
                                   q("SELECT * FROM inbounds WHERE port=? AND COALESCE(node_id,0)=0", (port,))):
         raise Err("پورت برای یک اینباند TCP رزرو شده است")
@@ -5258,7 +5345,7 @@ def node_call(n, fn):
 
 def node_up(ib):
     st = NODE_STATE.get(ib_node(ib)) or {}
-    return bool((st.get("up") or {}).get(ib["name"]))
+    return bool(st.get("ok") and now()-st.get("ts",0)<120 and (st.get("up") or {}).get(ib["name"]))
 
 
 def node_fw_script(ib, add):
@@ -5282,8 +5369,7 @@ def apply_vless_remote(ib, restart=False):
     if not n:
         return f"{name}: نودِ این اینباند پیدا نشد"
     if not ib["enabled"]:
-        vless_teardown_remote(ib)
-        return ""
+        return vless_teardown_remote(ib) or ""
     try:
         cfg = xray_build(ib)
     except Exception as ex:
@@ -5337,6 +5423,8 @@ def apply_vless_remote(ib, restart=False):
                 return f"{name}: راه‌اندازی Xray روی نود ناموفق بود — {(e or o).strip()[-250:]} (journalctl -u {unit} -e)"
             if rc == 2:
                 return f"{name}: Xray روی نود بعد از اجرا متوقف شد (پورت {ib['port']} اشغال است؟) — journalctl -u {unit} -e"
+            if rc:
+                return f"{name}: وضعیت اجرای Xray روی نود تأیید نشد"
         return ""
 
     try:
@@ -5345,10 +5433,11 @@ def apply_vless_remote(ib, restart=False):
         NODE_DIRTY.add(ib["id"])
         NODE_STATE[nid] = dict(NODE_STATE.get(nid) or {}, ok=False, ts=now(), err=str(e)[:200], up={})
         return f"{name}: {e} — بعد از وصل شدن نود دوباره اعمال می‌شود"
-    NODE_DIRTY.discard(ib["id"])         # خطای کانفیگ/سرویس با تکرار درست نمی‌شود؛ فقط قطعی اتصال دوباره امتحان می‌شود
+    NODE_DIRTY.discard(ib["id"])
     if w:
         return w
     st = NODE_STATE.setdefault(nid, dict(ok=True, ts=now(), err="", up={}, ver=n["xray_ver"] or ""))
+    st.update(ok=True, ts=now(), err="")
     st.setdefault("up", {})[name] = True
     return ""
 
@@ -5357,14 +5446,22 @@ def vless_teardown_remote(ib):
     nid = ib_node(ib)
     n = q("SELECT * FROM nodes WHERE id=?", (nid,), True)
     if not n:
-        return
+        return "نود موجود نیست"
     path, unit = xray_path(ib), xray_unit(ib)
-    script = (node_fw_script(ib, False) + f"; systemctl disable --now {shlex.quote(unit)} >/dev/null 2>&1; "
-              f"rm -f {shlex.quote(path)} {shlex.quote(path[:-5] + '.new.json')} {shlex.quote(path[:-5] + '.add.json')}; true")
+    qu = shlex.quote(unit)
+    script = (f"systemctl disable --now {qu} >/dev/null 2>&1; "
+              f"if systemctl is-active --quiet {qu}; then exit 1; fi; "
+              + node_fw_script(ib, False) +
+              f"; rm -f {shlex.quote(path)} {shlex.quote(path[:-5] + '.new.json')} {shlex.quote(path[:-5] + '.add.json')}")
     try:
-        node_call(n, lambda s: s.run(script, timeout=40))
+        rc, _, _ = node_call(n, lambda s: s.run(script, timeout=40))
+        if rc:
+            NODE_DIRTY.add(ib["id"])
+            return "توقف سرویس روی نود تأیید نشد"
     except Err as e:
         log.warning("teardown %s روی نود: %s", ib["name"], e)
+        NODE_DIRTY.add(ib["id"])
+        return "ارتباط با نود برای توقف اینباند برقرار نشد"
     NODE_DIRTY.discard(ib["id"])
     ((NODE_STATE.get(nid) or {}).get("up") or {}).pop(ib["name"], None)
 
@@ -5415,6 +5512,7 @@ def node_probe(n):
     except Err:
         pass
     NODE_STATE[nid] = dict(ok=True, ts=now(), err="", up=up, ver=ver, **metrics)
+    _invalidate_probe()
     if ver and ver != (n["xray_ver"] or ""):
         x("UPDATE nodes SET xray_ver=? WHERE id=?", (ver, nid))
 
@@ -5426,6 +5524,7 @@ def node_cycle(n):
         st = NODE_STATE.get(n["id"]) or {}
         NODE_STATE[n["id"]] = dict(st, ok=False, ts=now(), err=str(e)[:200], up={})
         node_drop(n["id"])
+        _invalidate_probe()
         return
     for r in q("SELECT id FROM inbounds WHERE node_id=?", (n["id"],)):
         if r["id"] in NODE_DIRTY:
@@ -5471,13 +5570,26 @@ def node_loop():
         time.sleep(STATS_INTERVAL)
 
 
+def online_ids(stamp=None, node=None):
+    stamp = now() if stamp is None else stamp
+    sql = """SELECT DISTINCT c.id FROM clients c JOIN client_inbound b ON b.client_id=c.id
+        JOIN inbounds i ON i.id=b.inbound_id
+        LEFT JOIN admins a ON a.id=c.owner_id LEFT JOIN api_keys k ON k.id=c.key_id
+        WHERE i.enabled=1 AND c.enabled=1 AND b.last_hs>:start AND b.last_hs<=:end
+        AND (c.expiry=0 OR c.expiry>:end) AND (c.limit_bytes=0 OR c.limit_bytes>c.up_bytes+c.down_bytes)
+        AND (a.id IS NULL OR (a.enabled=1 AND (a.expiry=0 OR a.expiry>:end)
+             AND (a.limit_bytes=0 OR a.used_bytes<a.limit_bytes)))
+        AND (k.id IS NULL OR ((k.expiry=0 OR k.expiry>:end) AND (k.limit_bytes=0 OR k.used_bytes<k.limit_bytes)))
+        AND (:node IS NULL OR i.node_id=:node)"""
+    return {r[0] for r in q(sql, {"start":stamp-180,"end":stamp,"node":node})}
+
+
 def ser_node(n):
     st = NODE_STATE.get(n["id"]) or {}
     ni = q("SELECT COUNT(*) c FROM inbounds WHERE node_id=?", (n["id"],), True)["c"]
     nc = q("""SELECT COUNT(DISTINCT ci.client_id) c FROM client_inbound ci JOIN inbounds i ON i.id=ci.inbound_id
               WHERE i.node_id=?""", (n["id"],), True)["c"]
-    online_count = q("""SELECT COUNT(DISTINCT ci.client_id) AS n FROM client_inbound ci
-        JOIN inbounds i ON i.id=ci.inbound_id WHERE i.node_id=? AND ci.last_hs>?""", (n["id"], now()-180), True)["n"]
+    online_count = len(online_ids(node=n["id"]))
     live = st.get("ok") and now()-st.get("ts", 0) < 120
     return dict(id=n["id"], name=n["name"], address=n["address"], ssh_port=n["ssh_port"], ssh_user=n["ssh_user"],
                 country=n["country"], online_count=online_count, cpu=st.get("cpu") if live else None,
@@ -5777,9 +5889,9 @@ def record_traffic(t, current, previous):
     if _TRAFFIC[2] < 60:
         return
     stamp = int(t)
-    counts = q("""SELECT COUNT(*), COUNT(CASE WHEN last_seen>? THEN 1 END),
+    counts = q("""SELECT COUNT(*), ?,
         COUNT(CASE WHEN enabled=1 AND expiry>? AND expiry<=? THEN 1 END) FROM clients""",
-        (stamp-180, stamp, stamp+259200), True)
+        (len(online_ids(stamp)), stamp, stamp+259200), True)
     x("INSERT OR REPLACE INTO traffic_samples VALUES(?,?,?,?,?,?,?)", (stamp, *_TRAFFIC, *counts))
     _TRAFFIC[:] = [0, 0, 0.0]
     x("DELETE FROM traffic_samples WHERE stamp < ?", (stamp - 31*86400,))
@@ -6016,6 +6128,7 @@ def backup_loop():
                     set_setting("backup_error", "")
         except Exception as e:
             log.exception("scheduled backup")
+            event("panel",0,"backup","error",True)
             try:
                 set_setting("backup_error", type(e).__name__)
             except Exception:
@@ -6110,7 +6223,7 @@ def sys_api():
     up = _rd("/proc/uptime").split()
     rx, tx, wrx, wtx = _net_counters(excl)
     cs = q("SELECT COUNT(*) n, COALESCE(SUM(up_bytes+down_bytes),0) u FROM clients", (), True)
-    on = q("SELECT COUNT(DISTINCT client_id) n FROM client_inbound WHERE last_hs>?", (now() - 180,), True)["n"]
+    on = len(online_ids())
     return jsonify(
         host=socket.gethostname(), kernel=platform.release(), cores=os.cpu_count() or 1,
         model=mm.group(1).strip() if mm else "", mhz=round(sum(mhz) / len(mhz)) if mhz else 0,
@@ -6125,23 +6238,349 @@ def sys_api():
 
 
 _PROBE_LOCK = threading.Lock()
+_PROBE_CHANGE = threading.Lock()
+_PROBE_EPOCH = 0
+
+
+def _invalidate_probe():
+    global _PROBE_STATE, _PROBE_EPOCH
+    with _PROBE_CHANGE:
+        _PROBE_EPOCH += 1
+        _PROBE_STATE = (0.0, *_PROBE_STATE[1:])
+
+
 _PROBE_STATE = (0.0, frozenset(), "", "", "")
 
 
 def _refresh_ifaces():
     global _PROBE_STATE
     try:
+        epoch = _PROBE_EPOCH
         ups = _read_up_ifaces()
         versions = []
         for tool in ("wg", "awg"):
             rc, out, _ = run([tool, "--version"], timeout=3)
             versions.append(out.strip() if rc == 0 else "")
         iface = detect_iface()
-        _PROBE_STATE = (time.monotonic(), frozenset(ups), *versions, iface)
+        with _PROBE_CHANGE:
+            if epoch == _PROBE_EPOCH:
+                _PROBE_STATE = (time.monotonic(), frozenset(ups), *versions, iface)
     except Exception:
         log.exception("interface status refresh failed")
     finally:
         _PROBE_LOCK.release()
+
+
+# ---- Local monitoring. Events contain codes and numeric IDs only. ----
+_EVENT_LABELS = {
+    "down": "سرویس پاسخ نمی‌دهد", "up": "سرویس دوباره در دسترس است",
+    "retry": "تلاش برای بازیابی", "failed": "بازیابی ناموفق بود",
+    "rollback": "تنظیمات قبلی بازگردانی شد", "rollback_failed": "اجرای تنظیمات قبلی ناموفق بود",
+    "partial": "عملیات به‌طور کامل اعمال نشد", "internal": "خطای داخلی در پنل",
+    "sub_invalid": "یکی از کانفیگ‌های اشتراک قابل تولید نیست",
+    "config": "بررسی کانفیگ ناموفق بود", "tls": "گواهی یا کلید HTTPS در دسترس نیست یا معتبر نیست",
+    "monitor": "بررسی وضعیت با خطا مواجه شد", "backup": "بکاپ خودکار ناموفق بود",
+    "sync": "همگام‌سازی سرویس ناموفق بود", "sync_ok": "همگام‌سازی انجام شد",
+}
+_CATEGORIES = dict(panel="پنل", node="نود", inbound="اینباند", api="API")
+_NOTIFY_FILE = os.path.join(os.path.dirname(DB_PATH), ".alerts.json")
+_EVENT_LOCK = threading.Lock()
+_LAST_EVENT = {}
+
+
+def _event_text(row):
+    label = _CATEGORIES.get(row["category"], "پنل")
+    return label + (f" #{row['subject']}" if row["subject"] else "") + " — " + _EVENT_LABELS.get(row["code"], "خطای سرویس")
+
+
+def event(category, subject, code, severity="error", notify=False):
+    try:
+        with LOCK, _EVENT_LOCK:
+            key = (category, int(subject), code)
+            t = now()
+            if t - _LAST_EVENT.get(key, 0) < 60:
+                return
+            if len(_LAST_EVENT) >= 1024:
+                _LAST_EVENT.clear()
+            pending = int(notify and os.path.isfile(_NOTIFY_FILE))
+            x("INSERT INTO panel_events(ts,category,subject,code,severity,pending) VALUES(?,?,?,?,?,?)",
+              (t, category, subject, code, severity, pending))
+            x("DELETE FROM panel_events WHERE id <= (SELECT MAX(id) FROM panel_events)-300")
+            _LAST_EVENT[key] = t
+    except Exception:
+        log.warning("event store unavailable")
+
+
+def _notify_cfg():
+    try:
+        cfg = json.loads(_read(_NOTIFY_FILE) or "{}")
+        if isinstance(cfg,dict) and cfg.get("token") and cfg.get("chat"):
+            return cfg
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _send_telegram(cfg, message):
+    # No redirects, no user-controlled host and no exception text containing the bot URL.
+    conn = http.client.HTTPSConnection("api.telegram.org", timeout=6)
+    try:
+        payload = json.dumps({"chat_id":cfg["chat"], "text":"SepiPanel\n"+message}).encode()
+        conn.request("POST", "/bot"+cfg["token"]+"/sendMessage", payload, {"Content-Type":"application/json"})
+        res = conn.getresponse()
+        return res.status == 200 and json.loads(res.read(65536)).get("ok") is True
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def _flush_alerts():
+    cfg = _notify_cfg()
+    if not cfg or now() < int(setting("alert_retry", "0")):
+        return
+    events = q("SELECT * FROM panel_events WHERE pending=1 AND ts>? ORDER BY id LIMIT 12", (now()-3600,))
+    if not events:
+        return
+    message = "\n".join(_event_text(row) for row in events)
+    if _send_telegram(cfg, message):
+        x("UPDATE panel_events SET pending=0 WHERE id<=?", (events[-1]["id"],))
+        set_setting("alert_retry",0)
+        set_setting("alert_error",0)
+    else:
+        set_setting("alert_error",now())
+        set_setting("alert_retry",now()+180)
+
+
+def _monitor_settings():
+    cfg = _notify_cfg()
+    return dict(automatic=setting("auto_repair","1")=="1", telegram=bool(cfg),
+                alert_error=int(setting("alert_error","0")), last_watch=int(setting("watch_seen","0")),
+                last_monitor=MONITOR_SEEN, count=q("SELECT COUNT(*) FROM panel_events", (), True)[0])
+
+
+@app.get("/api/monitor")
+@auth
+def monitor_status():
+    entries = [dict(ts=r["ts"], severity=r["severity"], message=_event_text(r))
+               for r in q("SELECT * FROM panel_events ORDER BY id DESC LIMIT 100")]
+    return jsonify(settings=_monitor_settings(), events=entries)
+
+
+@app.put("/api/monitor")
+@auth
+def monitor_save():
+    data = body()
+    if type(data.get("automatic")) is not bool or type(data.get("telegram")) is not bool:
+        raise Err("وضعیت پایش و هشدار را مشخص کنید")
+    old = _notify_cfg()
+    if data["telegram"]:
+        if (data.get("token") or data.get("chat")) and not request.is_secure and request.remote_addr not in ("127.0.0.1","::1"):
+            raise Err("برای تنظیم ربات از HTTPS یا دسترسی محلی استفاده کنید")
+        token = str(data.get("token") or "").strip()
+        chat = str(data.get("chat") or "").strip()
+        if token or chat or not old:
+            if not re.fullmatch(r"[0-9]{5,16}:[a-zA-Z0-9_-]{20,100}", token) or not re.fullmatch(r"-?[1-9][0-9]{0,18}", chat):
+                raise Err("توکن ربات و شناسهٔ عددی مقصد را با هم وارد کنید")
+            folder = os.path.dirname(_NOTIFY_FILE)
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                path = os.path.join(tmp, "config")
+                write_file(path, json.dumps(dict(token=token,chat=chat)), 0o600, backup=False)
+                os.replace(path, _NOTIFY_FILE)
+    elif os.path.exists(_NOTIFY_FILE):
+        os.unlink(_NOTIFY_FILE)
+    if old != _notify_cfg():
+        x("UPDATE panel_events SET pending=0 WHERE pending=1")
+        set_setting("alert_retry",0)
+        set_setting("alert_error",0)
+    set_setting("auto_repair",int(data["automatic"]))
+    return jsonify(ok=True,settings=_monitor_settings())
+
+
+@app.post("/api/monitor/test")
+@auth
+def test_notification():
+    cfg = _notify_cfg()
+    if not cfg:
+        raise Err("ابتدا هشدار تلگرام را تنظیم کنید")
+    if not _send_telegram(cfg, "پیام آزمایشی پایش پنل"):
+        raise Err("ارسال انجام نشد. مقصد، شروع گفت‌وگو با ربات و دسترسی به تلگرام را بررسی کنید")
+    set_setting("alert_retry",0)
+    set_setting("alert_error",0)
+    return jsonify(ok=True)
+
+
+def _check_inbound(ib):
+    """Inspect this managed service and its installed config. Do not start a client or dial an endpoint."""
+    if not ib["enabled"]:
+        raise Err("اینباند غیرفعال است")
+    if ib_node(ib):
+        node = q("SELECT * FROM nodes WHERE id=?", (ib_node(ib),), True)
+        if not node:
+            raise Err("نود در دسترس نیست")
+        unit, cmd, path = (shlex.quote(val) for val in (xray_unit(ib),node["xray_bin"] or XRAY_BIN,xray_path(ib)))
+        rc, _, _ = node_call(node,lambda session:session.run(
+            f"systemctl is-active --quiet {unit} && {cmd} run -test -c {path} >/dev/null 2>&1",timeout=22))
+        return [("سرویس و فایل Xray روی نود",rc==0)]
+    checks = [("وضعیت سرویس",iface_up(ib))]
+    if is_vless(ib):
+        binary = xray_bin()
+        checks.append(("اعتبار فایل فعال Xray", bool(binary and run([binary,"run","-test","-c",xray_path(ib)],timeout=20)[0]==0)))
+    elif is_ovpn(ib):
+        checks.append(("فایل سرور OpenVPN",bool(_read(ovpn_conf_path(ib)))))
+        checks.append(("تازگی آمار OpenVPN",ovpn_status(ib) is not None))
+    elif is_l2tp(ib):
+        checks.append(("فایل‌های سرویس",all(_read(L2TP_FILES[k]) for k in ("xl2tpd","ppp","ipsec_conf"))))
+    else:
+        checks.append(("اعتبار فایل رابط", run([tools(ib)[1],"strip",conf_path(ib)], timeout=10)[0]==0))
+        rc, out, _ = run([tools(ib)[0],"show",ib["name"],"listen-port"],timeout=6)
+        checks.append(("پورت رابط",rc==0 and out.strip()==str(ib["port"])))
+    if is_vless(ib) or is_ovpn(ib) or is_l2tp(ib):
+        for net in sorted(ib_nets(ib)):
+            rc, out, _ = run(["ss", "-Hln"+("t" if net=="tcp" else "u"),"sport","=",":"+str(ib["port"])],timeout=5)
+            checks.append((f"پورت {net.upper()} روی سرور",bool(out.strip()) if rc==0 else None))
+    return checks
+
+
+@app.post("/api/inbounds/<int:iid>/check")
+@auth
+def inbound_check(iid):
+    ib = q("SELECT * FROM inbounds WHERE id=?", (iid,), True) or abort(404)
+    try:
+        checks = _check_inbound(ib)
+    except Err:
+        raise
+    except Exception:
+        event("inbound",iid,"config")
+        raise Err("اجرای بررسی ناموفق بود")
+    healthy = all(ok is True for _,ok in checks)
+    if not healthy:
+        event("inbound",iid,"config","warn")
+    return jsonify(healthy=healthy, checks=[dict(label=k,ok=v) for k,v in checks])
+
+
+MONITOR_SEEN = 0
+_HEALTH_COUNTS = {}
+_REPAIR_TIMES = {}
+
+
+def _incident(kind, key, good):
+    identity = (kind,key)
+    previous = _HEALTH_COUNTS.get(identity,0)
+    if good:
+        if previous >= 2:
+            event(kind,key,"up","info",True)
+        _HEALTH_COUNTS.pop(identity,None)
+        return 0
+    count = previous+1
+    _HEALTH_COUNTS[identity] = count
+    if count==2:
+        event(kind,key,"down","error",True)
+    return count
+
+
+def _can_repair(key, t):
+    attempts = [when for when in _REPAIR_TIMES.get(key, []) if t-when < 3600]
+    if len(attempts)>=3 or (attempts and t-attempts[-1]<300):
+        return False
+    _REPAIR_TIMES[key] = attempts+[t]
+    return True
+
+
+def monitor_cycle():
+    global MONITOR_SEEN
+    MONITOR_SEEN = now()
+    for nid in [r[0] for r in q("SELECT id FROM nodes")]:
+        st = NODE_STATE.get(nid, {})
+        if st or now()-PROC_START>90:
+            _incident("node",nid,st.get("ok") and now()-st.get("ts",0)<120)
+    active = {r["id"]:r for r in q("SELECT * FROM inbounds WHERE enabled=1")}
+    for iid, ib in active.items():
+        if ib_node(ib):
+            st = NODE_STATE.get(ib_node(ib), {})
+            if not st.get("ok") or now()-st.get("ts",0)>=120:
+                continue
+        try:
+            down = _incident("inbound",iid,iface_up(ib))
+            if down<2 or setting("auto_repair","1")!="1" or not APPLY_LOCK.acquire(False):
+                continue
+            try:
+                current = q("SELECT * FROM inbounds WHERE id=?", (iid,), True)
+                if current!=ib or not current["enabled"] or iface_up(current):
+                    continue
+                if not _can_repair(("inbound",iid), time.monotonic()):
+                    continue
+                event("inbound",iid,"retry","warn")
+                if apply_inbound(iid,restart=True):
+                    event("inbound",iid,"failed","error",True)
+            finally:
+                APPLY_LOCK.release()
+        except Exception:
+            event("inbound",iid,"monitor","warn")
+    for identity in list(_HEALTH_COUNTS):
+        if identity[0]=="inbound" and identity[1] not in active:
+            _HEALTH_COUNTS.pop(identity,None)
+
+
+def monitor_loop():
+    while True:
+        time.sleep(30)
+        try:
+            monitor_cycle()
+        except Exception:
+            event("panel",0,"monitor","warn")
+
+
+def _loopback_healthy():
+    c = panel_cfg()
+    # Only the fixed local probe, without tokens, cookies, proxy settings or redirects.
+    runtime = json.loads(setting("watch_live","{}"))
+    c["port"] = runtime.get("port",c["port"])
+    if runtime.get("tls",bool(c["cert"] or c["key"])):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        conn = http.client.HTTPSConnection("127.0.0.1", c["port"],timeout=5,context=context)
+    else:
+        conn = http.client.HTTPConnection("127.0.0.1", c["port"],timeout=5)
+    try:
+        conn.request("GET","/sub/diagnostic-no-user")
+        response = conn.getresponse()
+        return response.status==404 and response.getheader("X-Sepi-Probe")=="ok"
+    except (OSError,http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def watch_cycle():
+    state = run(["systemctl","is-active","sepipanel.service"],timeout=5)[1].strip()
+    set_setting("watch_seen",now())
+    if state in ("active","failed"):
+        count = _incident("panel",0,state=="active" and _loopback_healthy())
+        if count>=3 and setting("auto_repair","1")=="1" and _can_repair(("panel",0),time.monotonic()):
+            event("panel",0,"retry","warn")
+            # try-restart respects a deliberate systemctl stop.
+            action = "try-restart" if state=="active" else "restart"
+            if run(["systemctl",action,"sepipanel.service"],timeout=45)[0]:
+                event("panel",0,"failed","error",True)
+    elif state=="inactive":
+        _HEALTH_COUNTS.pop(("panel",0), None)
+    _flush_alerts()
+
+
+def watch_main():
+    # Reopen SQLite after a restore instead of writing into the replaced file.
+    inode = os.stat(DB_PATH).st_ino
+    while True:
+        time.sleep(20)
+        if os.stat(DB_PATH).st_ino != inode:
+            return
+        try:
+            watch_cycle()
+        except Exception:
+            log.warning("watchdog tick failed")
+
 
 
 def up_ifaces():
@@ -6154,7 +6593,7 @@ def up_ifaces():
             _PROBE_LOCK.release()
             raise
         worker.join(timeout=0.35)
-    return _PROBE_STATE[1]
+    return _PROBE_STATE[1] if _PROBE_STATE[0] and time.monotonic()-_PROBE_STATE[0] <= 90 else frozenset()
 
 
 def _read_up_ifaces():
@@ -6186,7 +6625,8 @@ def state_super():
                       update_interval=int(setting("update_interval", "12") or 12)),
         role="super", admins=[ser_admin(a) for a in q("SELECT * FROM admins ORDER BY id DESC")],
         nodes=[ser_node(n) for n in q("SELECT * FROM nodes ORDER BY id")],
-        defaults=inbound_defaults(), panel=panel_info(), tor=tor_brief(),
+        defaults=inbound_defaults(), panel=panel_info(), tor=tor_brief(), monitor=_monitor_settings(),
+        probe_pending=not _PROBE_STATE[0] or time.monotonic()-_PROBE_STATE[0]>10,
         server=dict(wg=ver, awg=aver, nat_iface=iface, qr=bool(qrcode),
                     now=now(), base=base_url()))
 
@@ -6195,10 +6635,13 @@ def ser_admin(a):
     d = {k: a[k] for k in ("id", "username", "name", "note", "enabled", "limit_bytes", "used_bytes", "expiry",
                            "created", "last_login")}
     d["state"] = admin_state(a)
-    cs = q("SELECT COUNT(*) n, COALESCE(SUM(up_bytes+down_bytes),0) u, "
-           "COALESCE(SUM(CASE WHEN last_seen>? THEN 1 ELSE 0 END),0) o FROM clients WHERE owner_id=?",
-           (now() - 180, a["id"]), True)
-    d["clients"], d["clients_used"], d["online"] = cs["n"], cs["u"], cs["o"]
+    cs = q("SELECT COUNT(*) n, COALESCE(SUM(up_bytes+down_bytes),0) u FROM clients WHERE owner_id=?", (a["id"],), True)
+    if not hasattr(g, "_online_ids"):
+        g._online_ids = online_ids()
+    d["clients"], d["clients_used"] = cs["n"], cs["u"]
+    d["online"] = sum(r[0] in g._online_ids for r in q("SELECT id FROM clients WHERE owner_id=?", (a["id"],)))
+
+
     return d
 
 
@@ -6449,17 +6892,33 @@ def admin_renew(aid):
     return jsonify(ok=True, warn=apply_many(admin_inbounds(aid)))
 
 
+_IB_WRITER = threading.RLock()
+
+
+def _write_inbound(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _IB_WRITER:
+            return fn(*args, **kwargs)
+    return wrapped
+
+
 @app.post("/api/inbounds")
 @auth
 def inbound_create():
-    o = parse_inbound(body())
-    iid = x(f"INSERT INTO inbounds({','.join(IB_COLS)},enabled,created) VALUES({','.join('?' * len(IB_COLS))},1,?)",
-            [o[c] for c in IB_COLS] + [now()])
+    with _IB_WRITER:
+        o = parse_inbound(body())
+        with transaction():
+            iid = x(f"INSERT INTO inbounds({','.join(IB_COLS)},enabled,created) VALUES({','.join('?' * len(IB_COLS))},1,?)",
+                    [o[c] for c in IB_COLS] + [now()])
+            if is_vless(o):
+                xray_api_port({"id":iid})
     return jsonify(ok=True, id=iid, warn=apply_inbound(iid))
 
 
 @app.put("/api/inbounds/<int:iid>")
 @auth
+@_write_inbound
 def inbound_update(iid):
     cur = q("SELECT * FROM inbounds WHERE id=?", (iid,), True) or abort(404)
     d = body()
@@ -6479,6 +6938,7 @@ def inbound_update(iid):
                 issued[r["client_id"]] = _issue_cert(candidate)
     with APPLY_LOCK:
         with transaction():
+            prior = {r["client_id"]:r for r in q("SELECT * FROM client_inbound WHERE inbound_id=?", (iid,))}
             if q("SELECT * FROM inbounds WHERE id=?", (iid,), True) != cur:
                 raise Err("اطلاعات اینباند تغییر کرده است. دوباره تلاش کنید")
             if is_ovpn(cur):
@@ -6489,28 +6949,79 @@ def inbound_update(iid):
             if not is_ovpn(cur):
                 sync_inbound_clients(iid)
         if cur["enabled"]:
-            teardown(cur)
-        w = apply_inbound(iid, restart=True)
+            stopped = True
+            try:
+                stopped = teardown(cur)
+                failed = bool(stopped or apply_inbound(iid, restart=True))
+            except Exception:
+                failed = True
+            if failed:
+                # Do not touch accounting counters or recreate links concurrently removed by the operator.
+                if not stopped:
+                    try:
+                        teardown(candidate)
+                    except Exception:
+                        event("inbound",iid,"sync","warn")
+                with transaction():
+                    x(f"UPDATE inbounds SET {','.join(c+'=?' for c in IB_COLS)} WHERE id=?", [cur[c] for c in IB_COLS]+[iid])
+                    for cid, row in prior.items():
+                        if is_ovpn(cur) and cid in issued:
+                            x("""UPDATE client_inbound SET ovpn_cn=?,ovpn_crt=?,ovpn_key=?
+                                 WHERE inbound_id=? AND client_id=? AND ovpn_cn=?""",
+                              (row["ovpn_cn"],row["ovpn_crt"],row["ovpn_key"],iid,cid,issued[cid][2]))
+                        elif cur["proto"] == "wg":
+                            x("UPDATE client_inbound SET ip6=?,psk=? WHERE inbound_id=? AND client_id=?",
+                              (row["ip6"],row["psk"],iid,cid))
+                try:
+                    restored = not apply_inbound(iid,restart=True)
+                except Exception:
+                    restored = False
+                event("inbound",iid,"rollback" if restored else "rollback_failed","warn" if restored else "error",True)
+                message = ("تغییر اعمال نشد. تنظیمات قبلی بازگردانی شد" if restored else
+                           "تنظیمات قبلی در دیتابیس بازگردانی شد اما اجرای سرویس تأیید نشد. وضعیت اینباند را بررسی کنید")
+                return jsonify(ok=False,applied=False,rolled_back=True,restored=restored,error=message), (409 if restored else 503)
+        _invalidate_probe()
+        w = ""
     tor_gc_safe()
     return jsonify(ok=True, warn=w)
 
 
 @app.delete("/api/inbounds/<int:iid>")
 @auth
+@_write_inbound
 def inbound_delete(iid):
     cur = q("SELECT * FROM inbounds WHERE id=?", (iid,), True) or abort(404)
-    teardown(cur)
-    x("DELETE FROM inbounds WHERE id=?", (iid,))
+    with APPLY_LOCK:
+        if teardown(cur):
+            raise Err("توقف اینباند روی نود تأیید نشد. حذف انجام نشد")
+        x("DELETE FROM inbounds WHERE id=?", (iid,))
+    _invalidate_probe()
     tor_gc_safe()
     return jsonify(ok=True)
 
 
 @app.post("/api/inbounds/<int:iid>/toggle")
 @auth
+@_write_inbound
 def inbound_toggle(iid):
     cur = q("SELECT * FROM inbounds WHERE id=?", (iid,), True) or abort(404)
-    x("UPDATE inbounds SET enabled=? WHERE id=?", (0 if cur["enabled"] else 1, iid))
-    return jsonify(ok=True, warn=apply_inbound(iid, restart=True))
+    with APPLY_LOCK:
+        x("UPDATE inbounds SET enabled=? WHERE id=?", (0 if cur["enabled"] else 1, iid))
+        try:
+            failed = bool(apply_inbound(iid, restart=True))
+        except Exception:
+            failed = True
+        if failed:
+            x("UPDATE inbounds SET enabled=? WHERE id=?", (cur["enabled"], iid))
+            try:
+                restored = not apply_inbound(iid, restart=True)
+            except Exception:
+                restored = False
+            event("inbound",iid,"rollback" if restored else "rollback_failed","warn" if restored else "error",True)
+            return jsonify(ok=False,rolled_back=True,restored=restored,
+                           error="تغییر وضعیت انجام نشد. تنظیم قبلی بازگردانی شد" if restored else
+                           "تنظیم قبلی ثبت شد، وضعیت سرویس را بررسی کنید"), (409 if restored else 503)
+    return jsonify(ok=True)
 
 
 @app.post("/api/inbounds/<int:iid>/restart")
@@ -7230,15 +7741,56 @@ def settings_save():
 
 
 # ------------------------------ لینک ساب ------------------------------
+def _skip_sub(iid):
+    g.sub_skipped = getattr(g, "sub_skipped", 0) + 1
+    event("inbound", iid, "sub_invalid", "warn")
+
+
+def _validate_sub_link(c, ci, ib):
+    if not ib:
+        raise ValueError
+    fields = ("xcfg","pki") if is_vless(ib) else ("ovpn","pki") if is_ovpn(ib) else ("obf",)
+    for field in fields:
+        if ib[field] and not isinstance(json.loads(ib[field]),dict):
+            raise ValueError
+    if is_vless(ib):
+        if not ci["vuuid"]:
+            raise ValueError
+        if is_ss(ib) and xcfg_of(ib)["ss_method"].startswith("2022-") and not pki_of(ib).get("ss_key"):
+            raise ValueError
+    elif is_l2tp(ib):
+        if not (ib["psk"] and ci["l2tp_user"] and ci["l2tp_pass"]):
+            raise ValueError
+    elif is_ovpn(ib):
+        if not (ci["ovpn_crt"] and ci["ovpn_key"] and pki_of(ib).get("ca_crt")):
+            raise ValueError
+    elif not (ib["public_key"] and c["private_key"] and ci["ip4"]):
+        raise ValueError
+
+
 def sub_data(token):
     c = q("SELECT * FROM clients WHERE token=?", (token,), True) or abort(404)
     rows = q("""SELECT ci.*, ib.id AS ibid FROM client_inbound ci JOIN inbounds ib ON ib.id=ci.inbound_id
                 WHERE ci.client_id=? AND ib.enabled=1 AND ib.exclude_sub=0 ORDER BY ib.id""", (c["id"],))
     out = []
     for ci in rows:
-        ib = q("SELECT * FROM inbounds WHERE id=?", (ci["ibid"],), True)
-        out.append((ci, ib))
+        ib = q("SELECT * FROM inbounds WHERE id=? AND enabled=1 AND exclude_sub=0", (ci["ibid"],), True)
+        if ib:
+            out.append((ci, ib))
     return c, out
+
+
+def _sub_values(c, items, render):
+    result = []
+    for ci, ib in items:
+        try:
+            _validate_sub_link(c, ci, ib)
+            result.append(render(ci, ib))
+        except Exception:
+            _skip_sub(ib["id"])
+    if items and not result:
+        abort(503, description="Subscription entries temporarily unavailable")
+    return result
 
 
 def qr_svg(text):
@@ -7617,7 +8169,7 @@ def sub_page(c, items, base):
     title = setting("sub_title", "WireGuard")
     tg = tg_id()
     active = st == "active"
-    online = active and c["last_seen"] and now() - c["last_seen"] < 180
+    online = active and any(ci["last_hs"] and 0 <= now()-ci["last_hs"] < 180 for ci, ib in items)
 
     # --- وضعیت ---
     if active:
@@ -7691,96 +8243,104 @@ def sub_page(c, items, base):
                  "<div class='warnb' style='margin-top:12px'>این لینک را برای دیگران ارسال نکنید؛ با آن می‌توان از اشتراک شما استفاده کرد.</div></section>")
         # --- کانفیگ‌ها ---
         for i, (ci, ib) in enumerate(items):
-            if is_ss(ib):
-                xo = xcfg_of(ib)
-                lk = ss_link(c, ci, ib)
-                qv = qr_data_uri(lk)
-                pw = (pki_of(ib).get("ss_key", "") + ":" + ci["vuuid"]) if xo["ss_method"].startswith("2022-") else ci["vuuid"]
-                cells = "".join(cell(f"v{i}_{j}", k, v, k == "Password") for j, (k, v) in enumerate(
-                    (("Server", endpoint_str(ib)), ("Method", xo["ss_method"]), ("Password", pw))))
-                h.append(f"<section class='card'><div class='ibh'><h3>{E(ib['name'])}</h3><span class='tg2'>Shadowsocks</span>"
+            checkpoint = len(h)
+            try:
+                _validate_sub_link(c, ci, ib)
+                if is_ss(ib):
+                    xo = xcfg_of(ib)
+                    lk = ss_link(c, ci, ib)
+                    qv = qr_data_uri(lk)
+                    pw = (pki_of(ib).get("ss_key", "") + ":" + ci["vuuid"]) if xo["ss_method"].startswith("2022-") else ci["vuuid"]
+                    cells = "".join(cell(f"v{i}_{j}", k, v, k == "Password") for j, (k, v) in enumerate(
+                        (("Server", endpoint_str(ib)), ("Method", xo["ss_method"]), ("Password", pw))))
+                    h.append(f"<section class='card'><div class='ibh'><h3>{E(ib['name'])}</h3><span class='tg2'>Shadowsocks</span>"
+                             + (f"<small>{E(ib['remark'])}</small>" if ib["remark"] else "") + "</div>"
+                             f"<div class='inf2'>{cells}</div><div class='acts'>"
+                             f"<button class='btn p' onclick=\"cp('u{i}')\">{_ic('link')}کپی لینک کانفیگ</button>"
+                             + (f"<button class='btn' onclick=\"qt('q{i}')\">{_ic('qr')}QR کد</button>" if qv else "")
+                             + "</div>"
+                             + (f"<div class='qrb' id='q{i}'><img src='{qv}' alt='QR'><small>در اپ v2rayNG / Hiddify / Streisand / Shadowrocket اسکن کنید</small></div>" if qv else "")
+                             + f"<details><summary>{_ic('link')}لینک کانفیگ <span dir='ltr'>(ss://)</span></summary><pre id='u{i}'>{E(lk)}</pre></details></section>")
+                    continue
+                if is_vless(ib):
+                    xo = xcfg_of(ib)
+                    lk = vless_link(c, ci, ib)
+                    qv = qr_data_uri(lk)
+                    sn = _comma(xo["server_names"])[0] if xo["security"] == "reality" else (xo["sni"] or "")
+                    trj = is_trojan(ib)
+                    kind = "Trojan" if trj else "VLESS"
+                    info = [("Server", endpoint_str(ib)), ("Transport", xo["transport"].upper()), ("Security", xo["security"].upper())]
+                    if sn:
+                        info.append(("SNI", sn))
+                    if xo["flow"]:
+                        info.append(("Flow", xo["flow"]))
+                    info.append(("Password" if trj else "UUID", ci["vuuid"]))
+                    cells = "".join(cell(f"v{i}_{j}", k, v, k in ("UUID", "Password")) for j, (k, v) in enumerate(info))
+                    h.append(f"<section class='card'><div class='ibh'><h3>{E(ib['name'])}</h3><span class='tg2'>{kind}</span>"
+                             + (f"<small>{E(ib['remark'])}</small>" if ib["remark"] else "") + "</div>"
+                             f"<div class='inf2'>{cells}</div><div class='acts'>"
+                             f"<button class='btn p' onclick=\"cp('u{i}')\">{_ic('link')}کپی لینک کانفیگ</button>"
+                             + (f"<button class='btn' onclick=\"qt('q{i}')\">{_ic('qr')}QR کد</button>" if qv else "")
+                             + "</div>"
+                             + (f"<div class='qrb' id='q{i}'><img src='{qv}' alt='QR'><small>در اپ v2rayNG / Hiddify / Streisand / Shadowrocket اسکن کنید</small></div>" if qv else "")
+                             + f"<details><summary>{_ic('link')}لینک کانفیگ <span dir='ltr'>({kind.lower()}://)</span></summary><pre id='u{i}'>{E(lk)}</pre></details></section>")
+                    continue
+                if is_ovpn(ib):
+                    ov = ovpn_of(ib)
+                    cells = "".join(cell(f"o{i}_{j}", k, v) for j, (k, v) in
+                                    enumerate((("Server", endpoint_str(ib)), ("Transport", ov["transport"].upper()), ("Cipher", ov["cipher"]))))
+                    h.append(f"<section class='card'><div class='ibh'><h3>{E(ib['name'])}</h3><span class='tg2'>OpenVPN</span>"
+                             + (f"<small>{E(ib['remark'])}</small>" if ib["remark"] else "") + "</div>"
+                             f"<div class='inf2'>{cells}</div><div class='acts'>"
+                             f"<a class='btn p' href='/sub/{tok}/{ib['id']}.ovpn'>{_ic('dl')}فایل کانفیگ <span dir='ltr'>(.ovpn)</span></a>"
+                             f"<button class='btn' onclick=\"cp('cf{i}')\">{_ic('copy')}کپی کانفیگ</button></div>"
+                             f"<details><summary>{_ic('code')}متن کامل کانفیگ</summary><pre id='cf{i}'>{E(build_conf(c, ci, ib))}</pre></details>"
+                             "<div class='warnb'>فایل .ovpn را در اپ OpenVPN Connect (اندروید/iOS/ویندوز/مک) یا بخش OpenVPN مودم/روتر وارد کنید.</div></section>")
+                    continue
+                if is_l2tp(ib):
+                    li = l2tp_info(c, ci, ib)
+                    cells = "".join(cell(f"l{i}{k}", lbl, li[k], True)
+                                    for k, lbl in (("server", "Server"), ("username", "Username"), ("password", "Password"), ("psk", "IPsec Pre-shared key")))
+                    allt = (f"Server: {li['server']}\nUsername: {li['username']}\nPassword: {li['password']}\nIPsec PSK: {li['psk']}")
+                    h.append(f"<section class='card'><div class='ibh'><h3>{E(ib['name'])}</h3><span class='tg2'>L2TP/IPsec</span>"
+                             + (f"<small>{E(ib['remark'])}</small>" if ib["remark"] else "") + "</div>"
+                             f"<div class='inf2'>{cells}</div>"
+                             f"<div class='acts'><button class='btn p' onclick=\"cp('la{i}')\">{_ic('copy')}کپی همهٔ اطلاعات</button></div>"
+                             f"<pre id='la{i}' style='display:none'>{E(allt)}</pre>"
+                             "<div class='warnb'>در مودم/روتر یا گوشی، نوع VPN را «L2TP/IPsec PSK» انتخاب کنید و مقادیر بالا را وارد کنید. "
+                             "اپ خاص لازم نیست.</div></section>")
+                    continue
+                conf = build_conf(c, ci, ib)
+                awg = is_awg(ib)
+                uri = "" if awg else build_uri(c, ci, ib)
+                addr, dns, mtu, ka, allowed = link_params(ci, ib)
+                qc = qr_data_uri(conf)
+                info = [("Endpoint", endpoint_str(ib)), ("IP", addr.split(",")[0].strip())]
+                if dns:
+                    info.append(("DNS", dns))
+                if mtu:
+                    info.append(("MTU", str(mtu)))
+                cells = "".join(cell(f"w{i}_{j}", k, v) for j, (k, v) in enumerate(info))
+                h.append(f"<section class='card'><div class='ibh'><h3>{E(ib['name'])}</h3>"
+                         f"<span class='tg2'>{'AmneziaWG' if awg else 'WireGuard'}</span>"
                          + (f"<small>{E(ib['remark'])}</small>" if ib["remark"] else "") + "</div>"
                          f"<div class='inf2'>{cells}</div><div class='acts'>"
-                         f"<button class='btn p' onclick=\"cp('u{i}')\">{_ic('link')}کپی لینک کانفیگ</button>"
-                         + (f"<button class='btn' onclick=\"qt('q{i}')\">{_ic('qr')}QR کد</button>" if qv else "")
+                         f"<a class='btn p' href='/sub/{tok}/{ib['id']}.conf'>{_ic('dl')}فایل کانفیگ <span dir='ltr'>(.conf)</span></a>"
+                         f"<button class='btn' onclick=\"cp('cf{i}')\">{_ic('copy')}کپی کانفیگ</button>"
+                         + (f"<button class='btn' onclick=\"cp('u{i}')\">{_ic('link')}کپی لینک کانفیگ</button>" if uri else "")
+                         + (f"<button class='btn' onclick=\"qt('q{i}')\">{_ic('qr')}QR کد</button>" if qc else "")
                          + "</div>"
-                         + (f"<div class='qrb' id='q{i}'><img src='{qv}' alt='QR'><small>در اپ v2rayNG / Hiddify / Streisand / Shadowrocket اسکن کنید</small></div>" if qv else "")
-                         + f"<details><summary>{_ic('link')}لینک کانفیگ <span dir='ltr'>(ss://)</span></summary><pre id='u{i}'>{E(lk)}</pre></details></section>")
-                continue
-            if is_vless(ib):
-                xo = xcfg_of(ib)
-                lk = vless_link(c, ci, ib)
-                qv = qr_data_uri(lk)
-                sn = _comma(xo["server_names"])[0] if xo["security"] == "reality" else (xo["sni"] or "")
-                trj = is_trojan(ib)
-                kind = "Trojan" if trj else "VLESS"
-                info = [("Server", endpoint_str(ib)), ("Transport", xo["transport"].upper()), ("Security", xo["security"].upper())]
-                if sn:
-                    info.append(("SNI", sn))
-                if xo["flow"]:
-                    info.append(("Flow", xo["flow"]))
-                info.append(("Password" if trj else "UUID", ci["vuuid"]))
-                cells = "".join(cell(f"v{i}_{j}", k, v, k in ("UUID", "Password")) for j, (k, v) in enumerate(info))
-                h.append(f"<section class='card'><div class='ibh'><h3>{E(ib['name'])}</h3><span class='tg2'>{kind}</span>"
-                         + (f"<small>{E(ib['remark'])}</small>" if ib["remark"] else "") + "</div>"
-                         f"<div class='inf2'>{cells}</div><div class='acts'>"
-                         f"<button class='btn p' onclick=\"cp('u{i}')\">{_ic('link')}کپی لینک کانفیگ</button>"
-                         + (f"<button class='btn' onclick=\"qt('q{i}')\">{_ic('qr')}QR کد</button>" if qv else "")
-                         + "</div>"
-                         + (f"<div class='qrb' id='q{i}'><img src='{qv}' alt='QR'><small>در اپ v2rayNG / Hiddify / Streisand / Shadowrocket اسکن کنید</small></div>" if qv else "")
-                         + f"<details><summary>{_ic('link')}لینک کانفیگ <span dir='ltr'>({kind.lower()}://)</span></summary><pre id='u{i}'>{E(lk)}</pre></details></section>")
-                continue
-            if is_ovpn(ib):
-                ov = ovpn_of(ib)
-                cells = "".join(cell(f"o{i}_{j}", k, v) for j, (k, v) in
-                                enumerate((("Server", endpoint_str(ib)), ("Transport", ov["transport"].upper()), ("Cipher", ov["cipher"]))))
-                h.append(f"<section class='card'><div class='ibh'><h3>{E(ib['name'])}</h3><span class='tg2'>OpenVPN</span>"
-                         + (f"<small>{E(ib['remark'])}</small>" if ib["remark"] else "") + "</div>"
-                         f"<div class='inf2'>{cells}</div><div class='acts'>"
-                         f"<a class='btn p' href='/sub/{tok}/{ib['id']}.ovpn'>{_ic('dl')}فایل کانفیگ <span dir='ltr'>(.ovpn)</span></a>"
-                         f"<button class='btn' onclick=\"cp('cf{i}')\">{_ic('copy')}کپی کانفیگ</button></div>"
-                         f"<details><summary>{_ic('code')}متن کامل کانفیگ</summary><pre id='cf{i}'>{E(build_conf(c, ci, ib))}</pre></details>"
-                         "<div class='warnb'>فایل .ovpn را در اپ OpenVPN Connect (اندروید/iOS/ویندوز/مک) یا بخش OpenVPN مودم/روتر وارد کنید.</div></section>")
-                continue
-            if is_l2tp(ib):
-                li = l2tp_info(c, ci, ib)
-                cells = "".join(cell(f"l{i}{k}", lbl, li[k], True)
-                                for k, lbl in (("server", "Server"), ("username", "Username"), ("password", "Password"), ("psk", "IPsec Pre-shared key")))
-                allt = (f"Server: {li['server']}\nUsername: {li['username']}\nPassword: {li['password']}\nIPsec PSK: {li['psk']}")
-                h.append(f"<section class='card'><div class='ibh'><h3>{E(ib['name'])}</h3><span class='tg2'>L2TP/IPsec</span>"
-                         + (f"<small>{E(ib['remark'])}</small>" if ib["remark"] else "") + "</div>"
-                         f"<div class='inf2'>{cells}</div>"
-                         f"<div class='acts'><button class='btn p' onclick=\"cp('la{i}')\">{_ic('copy')}کپی همهٔ اطلاعات</button></div>"
-                         f"<pre id='la{i}' style='display:none'>{E(allt)}</pre>"
-                         "<div class='warnb'>در مودم/روتر یا گوشی، نوع VPN را «L2TP/IPsec PSK» انتخاب کنید و مقادیر بالا را وارد کنید. "
-                         "اپ خاص لازم نیست.</div></section>")
-                continue
-            conf = build_conf(c, ci, ib)
-            awg = is_awg(ib)
-            uri = "" if awg else build_uri(c, ci, ib)
-            addr, dns, mtu, ka, allowed = link_params(ci, ib)
-            qc = qr_data_uri(conf)
-            info = [("Endpoint", endpoint_str(ib)), ("IP", addr.split(",")[0].strip())]
-            if dns:
-                info.append(("DNS", dns))
-            if mtu:
-                info.append(("MTU", str(mtu)))
-            cells = "".join(cell(f"w{i}_{j}", k, v) for j, (k, v) in enumerate(info))
-            h.append(f"<section class='card'><div class='ibh'><h3>{E(ib['name'])}</h3>"
-                     f"<span class='tg2'>{'AmneziaWG' if awg else 'WireGuard'}</span>"
-                     + (f"<small>{E(ib['remark'])}</small>" if ib["remark"] else "") + "</div>"
-                     f"<div class='inf2'>{cells}</div><div class='acts'>"
-                     f"<a class='btn p' href='/sub/{tok}/{ib['id']}.conf'>{_ic('dl')}فایل کانفیگ <span dir='ltr'>(.conf)</span></a>"
-                     f"<button class='btn' onclick=\"cp('cf{i}')\">{_ic('copy')}کپی کانفیگ</button>"
-                     + (f"<button class='btn' onclick=\"cp('u{i}')\">{_ic('link')}کپی لینک کانفیگ</button>" if uri else "")
-                     + (f"<button class='btn' onclick=\"qt('q{i}')\">{_ic('qr')}QR کد</button>" if qc else "")
-                     + "</div>"
-                     + (f"<div class='qrb' id='q{i}'><img src='{qc}' alt='QR'><small>در اپ WireGuard"
-                        f"{' / AmneziaWG' if awg else ''} اسکن کنید</small></div>" if qc else "")
-                     + (f"<details><summary>{_ic('link')}لینک کانفیگ <span dir='ltr'>(wireguard://)</span></summary><pre id='u{i}'>{E(uri)}</pre></details>" if uri else "")
-                     + f"<details><summary>{_ic('code')}متن کامل کانفیگ</summary><pre id='cf{i}'>{E(conf)}</pre></details>"
-                     + ("<div class='warnb'>این اینباند AmneziaWG است؛ فقط با اپ AmneziaWG (فایل .conf یا QR) کار می‌کند و در لینک ساب قرار نمی‌گیرد.</div>" if awg else "")
-                     + "</section>")
+                         + (f"<div class='qrb' id='q{i}'><img src='{qc}' alt='QR'><small>در اپ WireGuard"
+                            f"{' / AmneziaWG' if awg else ''} اسکن کنید</small></div>" if qc else "")
+                         + (f"<details><summary>{_ic('link')}لینک کانفیگ <span dir='ltr'>(wireguard://)</span></summary><pre id='u{i}'>{E(uri)}</pre></details>" if uri else "")
+                         + f"<details><summary>{_ic('code')}متن کامل کانفیگ</summary><pre id='cf{i}'>{E(conf)}</pre></details>"
+                         + ("<div class='warnb'>این اینباند AmneziaWG است؛ فقط با اپ AmneziaWG (فایل .conf یا QR) کار می‌کند و در لینک ساب قرار نمی‌گیرد.</div>" if awg else "")
+                         + "</section>")
+            except Exception:
+                del h[checkpoint:]
+                _skip_sub(ib["id"])
+        if getattr(g, "sub_skipped", 0):
+            h.append("<div class='warnb'>بعضی کانفیگ‌ها موقتاً در دسترس نیستند. با مدیر تماس بگیرید.</div>")
         if not items:
             h.append("<section class='card off'>هنوز کانفیگی به اشتراک شما اضافه نشده است.</section>")
 
@@ -7813,15 +8373,16 @@ def sub(token):
         "Profile-Title": "base64:" + base64.b64encode(f"{title} - {c['name']}".encode()).decode(),
         "Cache-Control": "no-store"}
     if fmt == "conf":
-        txt = "\n".join(f"# ===== {ib['name']} =====\n{build_conf(c, ci, ib)}" for ci, ib in items)
-        return Response(txt, mimetype="text/plain; charset=utf-8", headers=hdr)
+        values = _sub_values(c, items, lambda ci, ib: f"# ===== {ib['name']} =====\n{build_conf(c, ci, ib)}")
+        return Response("\n".join(values), mimetype="text/plain; charset=utf-8", headers=hdr)
     if fmt == "json":
-        return Response(json.dumps([dict(inbound=ib["name"], awg=is_awg(ib), proto=ib["proto"],
-                                         uri=(None if is_awg(ib) or is_l2tp(ib) or is_ovpn(ib) else build_uri(c, ci, ib)),
-                                         l2tp=(l2tp_info(c, ci, ib) if is_l2tp(ib) else None), conf=build_conf(c, ci, ib))
-                                    for ci, ib in items], ensure_ascii=False), mimetype="application/json", headers=hdr)
-    uris = "\n".join(build_uri(c, ci, ib) for ci, ib in items
-                     if not is_awg(ib) and not is_l2tp(ib) and not is_ovpn(ib) and not is_custom_sub(ib))
+        def entry(ci, ib):
+            return dict(inbound=ib["name"], awg=is_awg(ib), proto=ib["proto"],
+                        uri=None if is_awg(ib) or is_l2tp(ib) or is_ovpn(ib) else build_uri(c, ci, ib),
+                        l2tp=l2tp_info(c, ci, ib) if is_l2tp(ib) else None, conf=build_conf(c, ci, ib))
+        return Response(json.dumps(_sub_values(c, items, entry), ensure_ascii=False), mimetype="application/json", headers=hdr)
+    selected = [(ci, ib) for ci, ib in items if not is_awg(ib) and not is_l2tp(ib) and not is_ovpn(ib) and not is_custom_sub(ib)]
+    uris = "\n".join(_sub_values(c, selected, lambda ci, ib: build_uri(c, ci, ib)))
     if fmt == "raw":
         return Response(uris, mimetype="text/plain; charset=utf-8", headers=hdr)
     return Response(base64.b64encode(uris.encode()).decode(), mimetype="text/plain; charset=utf-8", headers=hdr)
@@ -7834,7 +8395,8 @@ def sub_custom(token):
     if client_state(c) != "active":
         return Response("subscription inactive", status=403, mimetype="text/plain")
     modern = request.args.get("format") == "flat"
-    cfgs = [vless_client_config(c, ci, ib, modern) for ci, ib in items if is_custom_sub(ib) and ci["vuuid"]]
+    cfgs = _sub_values(c, [(ci, ib) for ci, ib in items if is_custom_sub(ib)],
+                       lambda ci, ib: vless_client_config(c, ci, ib, modern))
     title = setting("sub_title", "WireGuard")
     hdr = {"Subscription-Userinfo": f"upload={c['up_bytes']}; download={c['down_bytes']}; total={c['limit_bytes']}; expire={c['expiry']}",
            "Profile-Update-Interval": setting("update_interval", "12"),
@@ -7851,6 +8413,7 @@ def sub_one(token, iid):
         if ib["id"] == iid:
             if is_l2tp(ib):
                 abort(404)      # L2TP فایل کانفیگ/QR ندارد
+            _sub_values(c, [(ci, ib)], lambda link, inbound: build_conf(c, link, inbound))
             return c, ci, ib
     abort(404)
 
@@ -8323,11 +8886,11 @@ async function api(p,m='GET',b){
  try{
  const r=await fetch(BASE+'/api'+p,{signal:ctrl?ctrl.signal:undefined,method:m,headers:{'Content-Type':'application/json','X-Requested-With':'sepipanel'},body:b?JSON.stringify(b):undefined});
  if(r.status==401){showLogin();throw new Error('نیاز به ورود')}
- const d=await r.json().catch(()=>null);if(!r.ok)throw new Error(d?.error||r.statusText);
+ const d=await r.json().catch(()=>null);if(!r.ok){if(d?.rolled_back)await load();throw new Error(d?.error||r.statusText)}
  if(d===null)throw new Error('پاسخ پنل قابل خواندن نیست');return d
  }catch(e){if(e.name==='AbortError')throw new Error('مهلت دریافت وضعیت تمام شد');throw e}
  finally{if(timer)clearTimeout(timer)}}
-async function act(fn,msg){try{const r=await fn();if(r&&r.warn)toast(r.warn,1);else if(msg)toast(msg);await load();return true}catch(e){toast(e.message,1);return false}}
+async function act(fn,msg){try{const r=await fn();if(r&&r.warn)toast((r.partial?"اعمال ناقص · ":"")+r.warn,1);else if(msg)toast(msg);await load();return true}catch(e){toast(e.message,1);return false}}
 function copy(t){if(navigator.clipboard&&isSecureContext)navigator.clipboard.writeText(t);else{const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}toast('کپی شد')}
 const IC={
  api:'<path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/>',
@@ -8755,13 +9318,14 @@ function nodProg(m,job){const box=m.querySelector('#ndF');m.querySelector('#nd_s
 /* ---------- اینباندها ---------- */
 function inbHTML(){return `<div class="bar2"><span></span><button class="p" onclick="newInb()">+ اینباند جدید</button></div>`+
  (S.inbounds.map(i=>`<article class="card ${i.up?'up':''}"><div class="row"><h3>${esc(i.name)}<small>${esc(i.remark)}</small>${i.awg?' <span class="tag">AmneziaWG</span>':''}${i.proto==='l2tp'?' <span class="tag">L2TP/IPsec</span>':''}${i.proto==='ovpn'?' <span class="tag">OpenVPN</span>':''}${i.proto==='vless'?' <span class="tag">VLESS</span>':''}${i.proto==='ss'?' <span class="tag">Shadowsocks</span>':''}${i.proto==='trojan'?' <span class="tag">Trojan</span>':''}${(i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')&&i.xcfg&&i.xcfg.custom_sub?' <span class="tag">ساب کاستوم</span>':''}${i.node_id?` <span class="tag">نود: ${esc(nodName(i.node_id))}</span>`:''}${i.exclude_sub?' <span class="tag">خارج از ساب</span>':''}${i.xcfg&&i.xcfg.exit?` <span class="tag">${esc(String(i.xcfg.exit).replace('tor:','Tor '))}</span>`:''}</h3>
- <span class="b ${i.enabled?(i.up?'ok':'warn'):''}">${i.enabled?(i.up?'بالا':'پایین (خطا؟)'):'غیرفعال'}</span></div>
+ <span class="b ${i.enabled?(i.up?'ok':'warn'):''}">${i.enabled?(S.probe_pending?'در حال بررسی':i.up?'بالا':'پایین (خطا؟)'):'غیرفعال'}</span></div>
  <div class="meta"><span>پورت: <b>${i.proto==='l2tp'?'500, 4500/udp':i.proto==='ovpn'?i.port+'/'+esc(i.ovpn.transport):(i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')?i.port+'/'+i.net:i.port+'/udp'}</b></span>${(i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')?'':`<span>IPv4: <b>${esc(i.address4)}</b></span>`}${i.address6?`<span>IPv6: <b>${esc(i.address6)}</b></span>`:''}
  <span>Endpoint: <b>${esc(i.endpoint||'(آدرس پنل)')}${i.endpoint_port?':'+i.endpoint_port:''}</b></span><span>DNS: <b>${esc(i.dns||'—')}</b></span>
  <span>MTU: <b>${i.mtu||'پیش‌فرض'}</b></span><span>کلاینت: <b>${i.clients}</b></span>
  ${i.proto==='l2tp'?`<span style="cursor:pointer" onclick="copy('${esc(i.psk)}')">IPsec PSK: <b>${esc(i.psk)}</b></span>`:i.proto==='ovpn'?`<span>رمزنگاری: <b>${esc(i.ovpn.cipher)}</b></span>${i.ovpn.tlscrypt?'<span>tls-crypt</span>':''}`:i.proto==='ss'?`<span>${esc(i.xcfg.ss_method)}</span><span>${esc(i.xcfg.ss_network)}</span>`:(i.proto==='vless'||i.proto==='trojan')?`<span>${esc(i.xcfg.transport)} + <b>${esc(i.xcfg.security)}</b></span>${i.xcfg.flow?`<span>${esc(i.xcfg.flow)}</span>`:''}${i.xcfg.security==='reality'?`<span style="cursor:pointer" onclick="copy('${esc(i.xcfg.reality_pub)}')">Public Key: <b>${esc((i.xcfg.reality_pub||'').slice(0,12))}…</b></span><span>SNI: <b>${esc((i.xcfg.server_names||'').split(',')[0])}</b></span>`:''}`:`<span style="cursor:pointer" onclick="copy('${esc(i.public_key)}')">کلید عمومی: <b>${esc(i.public_key.slice(0,12))}…</b></span>`}</div>
  <div class="acts"><button class="s" onclick="editInb(${i.id})">ویرایش</button>
  ${i.proto==='l2tp'?'':`<button class="s" onclick="cloneInb(${i.id})">ساخت مشابه</button>`}
+ ${i.enabled?`<button class="s" onclick="checkInbound15(${i.id},this)">بررسی سلامت</button>`:''}
  <button class="s" onclick="showConf(${i.id})">کانفیگ سرور</button>
  <button class="s" onclick="act(()=>api('/inbounds/${i.id}/restart','POST'),'ری‌استارت شد')">ری‌استارت</button>
  <button class="s" onclick="act(()=>api('/inbounds/${i.id}/toggle','POST'))">${i.enabled?'غیرفعال‌سازی':'فعال‌سازی'}</button>
@@ -9262,7 +9826,65 @@ function renewAdm(id){const a=S.admins.find(x=>x.id==id);
   o=>act(()=>api('/admins/'+id+'/renew','POST',o),'انجام شد'))}
 function delAdm(id,n){if(!confirm(`ادمین ${n} حذف شود؟`))return;const dc=confirm('کلاینت‌های این ادمین هم حذف شوند؟\nتأیید = حذف کلاینت‌ها   |   انصراف = انتقال به مدیر اصلی');act(()=>api('/admins/'+id,'DELETE',{delete_clients:dc}),'حذف شد')}
 /* ---------- تنظیمات ---------- */
-function setHTML(){const s=S.settings,p=S.panel,sv=S.server;setTimeout(remarkPrev,0);return `${backupBox(p.backup)}
+function monitorBox(){
+ const m=S.monitor||{},age=S.server.now-m.last_watch;
+ return `<div class="card" id="monitor15"><div class="ch">${ic('shield')}پایش و بازیابی</div>
+ <div class="acts"><span class="pill" style="--col:var(--${m.last_watch&&age<100?'ok':'warn'})">${m.last_watch&&age<100?'پایشگر پاسخ می‌دهد':'پایشگر هنوز تأیید نشده'}</span>
+ <button class="s" onclick="monitorLog()">گزارش رویدادها (${fa(m.count||0)})</button>
+ <button class="s" onclick="monitorSettings()">تنظیمات پایش</button></div>
+ <p class="mut">بازیابی خودکار ${m.automatic?'روشن':'خاموش'} · هشدار تلگرام ${m.telegram?'روشن':'خاموش'}</p>
+ ${m.alert_error?'<p role="alert">ارسال آخرین هشدار تلگرام ناموفق بود.</p>':''}</div>`
+}
+async function monitorLog(){
+ const box=modal(`<h2>گزارش رویدادها</h2><div id="report15" class="mut">در حال دریافت…</div>
+ <div class="mfoot"><button class="s">بستن</button><button class="p">تازه‌سازی</button></div>`);
+ box.querySelector('.s').onclick=()=>box.remove();
+ const refresh=async()=>{
+  const el=box.querySelector('#report15');
+  try{
+   const r=await api('/monitor');
+   el.innerHTML=r.events.map(e=>`<div style="padding:10px 0;border-bottom:1px solid var(--line)"><small>${esc(new Date(e.ts*1000).toLocaleString('fa-IR'))}</small>
+   <div style="color:var(--${e.severity==='error'?'bad':e.severity==='warn'?'warn':'ok'})">${esc(e.message)}</div></div>`).join('')||'رویدادی ثبت نشده است.'
+  }catch(e){el.textContent=e.message}
+ };
+ box.querySelector('.p').onclick=refresh;await refresh()
+}
+function monitorSettings(){
+ const m=S.monitor||{};
+ const box=modal(`<h2>تنظیمات پایش</h2>
+ <div class="fg"><label class="chk"><input id="repair15" type="checkbox" ${m.automatic?'checked':''}>بازیابی خودکار پنل و اینباندهای فعال</label>
+ <small>پس از چند بررسی ناموفق، حداکثر ۳ بار در ساعت برای هر سرویس. توقف دستی پنل از طریق systemctl حفظ می‌شود.</small></div>
+ <div class="fg"><label class="chk"><input id="notify15" type="checkbox" ${m.telegram?'checked':''}>ارسال هشدار تلگرام</label></div>
+ <div id="bot15"><p class="mut">ابتدا ربات را در تلگرام شروع کنید. فقط وضعیت سرویس و شمارهٔ آن ارسال می‌شود. ${m.telegram?'برای حفظ مقصد فعلی هر دو کادر را خالی بگذارید. خاموش کردن هشدار، اطلاعات ربات را حذف می‌کند.':''}</p>
+ <div class="fg"><label>توکن ربات</label><input dir="ltr" id="botToken15" type="password" autocomplete="new-password"></div>
+ <div class="fg"><label>شناسهٔ عددی گفت‌وگو</label><input dir="ltr" id="chat15" autocomplete="off"></div>
+ ${m.telegram?'<button class="s" id="send15">ارسال تست به مقصد ذخیره‌شده</button>':''}</div>
+ <div class="mfoot"><button class="s" id="close15">انصراف</button><button class="p" id="save15">ذخیره</button></div>`);
+ const e=id=>box.querySelector('#'+id+'15');
+ e('notify').onchange=()=>e('bot').hidden=!e('notify').checked;e('notify').onchange();
+ e('close').onclick=()=>box.remove();
+ if(e('send'))e('send').onclick=()=>act(()=>api('/monitor/test','POST',{}),'پیام آزمایشی ارسال شد');
+ e('save').onclick=async()=>{
+  const telegram=e('notify').checked, automatic=e('repair').checked;
+  const token=telegram?e('botToken').value.trim():'',chat=telegram?e('chat').value.trim():'';
+  if((token||chat)&&!window.isSecureContext)return toast('برای ارسال توکن از HTTPS یا دسترسی محلی استفاده کنید',1);
+  e('save').disabled=true;
+  try{await api('/monitor','PUT',{automatic,telegram,token,chat});box.remove();toast('تنظیمات پایش ذخیره شد');await load()}
+  catch(err){toast(err.message,1)}finally{e('save').disabled=false}
+ }
+}
+async function checkInbound15(id,btn){
+ btn.disabled=true;
+ try{
+  const r=await api('/inbounds/'+id+'/check','POST',{});
+  const m=modal(`<h2>نتیجهٔ بررسی اینباند</h2><div class="kv">${r.checks.map(c=>`<span>${esc(c.label)}</span><b style="color:var(--${c.ok===true?'ok':c.ok===false?'bad':'warn'})">${c.ok===true?'تأیید شد':c.ok===false?'ناموفق':'نامشخص'}</b>`).join('')}</div>
+   <p class="mut">این بررسی روی سرور انجام می‌شود. دسترسی از اینترنت و اتصال نهایی کاربر به شبکه بررسی نشده است.</p>
+   <div class="mfoot"><button class="s">بستن</button></div>`);
+  m.querySelector('button').onclick=()=>m.remove()
+ }catch(e){toast(e.message,1)}finally{btn.disabled=false}
+}
+
+function setHTML(){const s=S.settings,p=S.panel,sv=S.server;setTimeout(remarkPrev,0);return `${monitorBox()}${backupBox(p.backup)}
 ${p.default_pass?`<div class="card" style="border-inline-start:4px solid var(--bad)"><b>هشدار امنیتی:</b> رمز پیش‌فرض داخل فایل هنوز فعال است. همین حالا از «حساب مدیر» عوضش کن.</div>`:''}
 ${p.restart_needed?`<div class="card" style="border-inline-start:4px solid var(--warn)">تغییر پورت/HTTPS ذخیره شده ولی هنوز اعمال نشده. <button class="p" onclick="restartPanel()">ری‌استارت پنل</button></div>`:''}
 <div class="sgrid"><div class="card"><div class="ch">${ic('globe')}دامنه، پورت و HTTPS پنل</div>
@@ -9296,6 +9918,7 @@ function savePanel(){act(()=>api('/panel','PUT',{domain:$('#p_dom').value,port:$
 async function restartPanel(){if(!confirm('پنل ری‌استارت می‌شود و به آدرس جدید می‌روید. ادامه؟'))return;try{const r=await api('/panel/restart','POST');toast('در حال ری‌استارت…');setTimeout(()=>{location.href=r.url},3500)}catch(e){toast(e.message,1)}}
 function issueCert(){toast('در حال گرفتن گواهی… (تا ۲ دقیقه)');act(()=>api('/panel/cert','POST',{domain:$('#p_dom').value,email:$('#p_mail').value}),'گواهی ساخته شد؛ پنل را ری‌استارت کنید')}
 async function saveAcct(){try{await api('/panel/account','POST',{current:$('#a_cur').value,user:$('#a_user').value,password:$('#a_new').value});toast('ذخیره شد');$('#a_cur').value='';$('#a_new').value='';await load()}catch(e){toast(e.message,1)}}
+setInterval(()=>{if(S&&S.probe_pending&&TAB==='inb'&&!document.hidden&&!$('.ov')&&!selecting)load(true)},3000);
 load();setInterval(()=>{if(S&&!document.hidden&&TAB!=='set'&&!document.querySelector('.ov')&&TAB!=='tun'&&TAB!=='sta'&&document.activeElement!==$('#cq')&&!selecting)load(true)},20000);
 </script></body></html>"""
 
@@ -9454,6 +10077,8 @@ class PanelServer(ThreadedWSGIServer):
 
 def main():
     global _WEB_SERVER
+    if "--watch" in sys.argv:
+        return watch_main()
     if "--cli" in sys.argv:
         sys.exit(cli(sys.argv[sys.argv.index("--cli") + 1:]))
     if "--reset" in sys.argv:
@@ -9467,7 +10092,15 @@ def main():
     c = panel_cfg()
     tls = tls_files()
     if (c["cert"] or c["key"]) and not tls:
-        log.warning("فایل گواهی/کلید پیدا نشد؛ پنل بدون HTTPS بالا می‌آید")
+        event("panel",0,"tls","error",True)
+        sys.exit("TLS is configured but the certificate or key is missing. Refusing to serve HTTP.")
+    if tls:
+        try:
+            _tls_context(tls)
+        except (ValueError, OSError):
+            event("panel",0,"tls","error",True)
+            sys.exit("TLS certificate or key is invalid. Refusing to serve HTTP.")
+    _reserve_existing()
     RUN.update(port=c["port"], tls=bool(tls), cert_mtime=os.path.getmtime(tls[0]) if tls else 0)
     app.config["SESSION_COOKIE_SECURE"] = bool(tls)
     threading.Thread(target=reconcile, daemon=True).start()
@@ -9480,6 +10113,8 @@ def main():
     log.info("SepiPanel %s on %s://%s:%s", PANEL_VERSION, "https" if tls else "http", PANEL_HOST, c["port"])
     with PanelServer(PANEL_HOST, c["port"], app, tls) as server:
         _WEB_SERVER = server
+        set_setting("watch_live",json.dumps(dict(port=c["port"],tls=bool(tls))))
+        threading.Thread(target=monitor_loop, daemon=True).start()
         try:
             server.serve_forever()
         finally:

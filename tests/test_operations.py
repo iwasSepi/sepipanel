@@ -261,7 +261,7 @@ class OperationTests(unittest.TestCase):
         data = dict(name="one",proto="vless",port=44111,xcfg=dict(security="none"))
         iid = self.api("inbounds",data).get_json()["id"]
         p.xray_bin = lambda: "xray"
-        with patch.object(p, "teardown") as stop:
+        with patch.object(p, "teardown", return_value=None) as stop:
             data["port"] = 44112
             r = self.api(f"inbounds/{iid}",data,"PUT")
             self.assertEqual(r.status_code,400)
@@ -381,4 +381,219 @@ systemctl(){ echo "$1" >> calls; if [ "$1" = is-active ] && [ "$FAIL" = 1 ]; the
                 self.assertFalse(fetched["custom_sub_url"])
                 self.assertFalse(fetched["custom_sub_flat_url"])
                 p.x("UPDATE inbounds SET enabled=1,exclude_sub=0 WHERE id=?",(iid,))
+
+
+    def test_subscription_isolates_broken_entries(self):
+        p = self.p
+        c = self.client()
+        bad = p.x("INSERT INTO inbounds(name,proto,port,address4,public_key) VALUES('broken','wg',35555,'10.9.0.1/24',NULL)")
+        p.x("INSERT INTO client_inbound(client_id,inbound_id,ip4) VALUES(?,?,'10.9.0.2')",(c["id"],bad))
+        url = "/sub/" + c["token"]
+        for fmt in ("raw", "conf", "json", "html", ""):
+            with self.subTest(fmt=fmt):
+                r = self.web.get(url+"?format="+fmt)
+                self.assertEqual(r.status_code,200)
+                self.assertEqual(r.headers["X-Sepi-Skipped"],"1")
+                self.assertNotIn(b"broken",r.data)
+        self.assertEqual(len(self.web.get(url+"?format=json").get_json()),1)
+        self.assertEqual(self.web.get(url+f"/{bad}.conf").status_code,503)
+        self.assertEqual(self.web.get(url+f"?inbound={bad}").status_code,503)
+        p.x("UPDATE clients SET enabled=0")
+        self.assertEqual(self.web.get(url).status_code,403)
+
+    def test_custom_link_fault_isolation(self):
+        p = self.p
+        ids = [self.api("inbounds",dict(name="ss"+str(i),port=36000+i,proto="ss",
+                                        xcfg=dict(custom_sub=1))).get_json()["id"] for i in range(2)]
+        c = self.client(inbounds=ids)
+        p.x("UPDATE client_inbound SET vuuid='' WHERE inbound_id=?",(ids[0],))
+        for end in ("/custom","/custom?format=flat"):
+            r = self.web.get("/sub/"+c["token"]+end)
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(len(r.get_json()),1)
+            self.assertEqual(r.headers["X-Sepi-Skipped"],"1")
+
+    def test_internal_ports_are_reserved_per_node(self):
+        p = self.p
+        data = dict(name="first",proto="vless",port=34531,xcfg=dict(security="none"))
+        iid = self.api("inbounds",data).get_json()["id"]
+        port = p.xray_api_port({"id":iid})
+        self.assertEqual(self.api("inbounds",dict(data,name="same",port=port)).status_code,400)
+        self.assertEqual(self.api("panel",dict(port=port),"PUT").status_code,400)
+        nid = p.x("INSERT INTO nodes(name,address) VALUES('remote','node.example')")
+        self.assertEqual(self.api("inbounds",dict(data,name="other",port=port,node_id=nid)).status_code,200)
+        self.assertEqual(p.xray_api_port({"id":iid}),port)
+        p.x("DELETE FROM inbounds WHERE id=?",(iid,))
+        self.assertNotIn(port,p._api_ports(0))
+
+    def test_offline_clients_and_inbounds(self):
+        p = self.p
+        self.client()
+        p.x("UPDATE client_inbound SET last_hs=?", (p.now(),))
+        def online():
+            return self.web.get("/ops/api/state").get_json()["clients"][0]["online"]
+        self.assertTrue(online())
+        for sql in ("UPDATE clients SET enabled=0","UPDATE clients SET expiry=1","UPDATE inbounds SET enabled=0"):
+            p.x("UPDATE clients SET enabled=1,expiry=0")
+            p.x(sql)
+            self.assertFalse(online())
+            self.assertEqual(p.online_ids(),set())
+
+    def test_failed_edit_restores_keys_and_port(self):
+        p = self.p
+        self.client()
+        key = p.gen_psk()
+        p.x("UPDATE inbounds SET use_psk=1,private_key=?",(p.gen_private(),))
+        p.x("UPDATE client_inbound SET psk=?",(key,))
+        snapshot = tuple(p.q("SELECT * FROM inbounds",(),True))
+        with patch.object(p,"teardown",return_value=None), patch.object(p,"apply_inbound",side_effect=["failed",""]) as apply:
+            r = self.api(f"inbounds/{self.ib}",dict(name="new",port=35560,address4="10.44.0.1/30",use_psk=False),"PUT")
+        self.assertEqual(r.status_code,409,r.data)
+        self.assertTrue(r.get_json()["restored"])
+        self.assertEqual(apply.call_count,2)
+        self.assertEqual(tuple(p.q("SELECT * FROM inbounds",(),True)),snapshot)
+        self.assertEqual(p.q("SELECT psk FROM client_inbound",(),True)[0],key)
+        with patch.object(p,"apply_inbound",return_value="fail"):
+            r = self.api(f"inbounds/{self.ib}/toggle",{})
+        self.assertEqual(r.status_code,503)
+        self.assertFalse(r.get_json()["restored"])
+        self.assertEqual(p.q("SELECT enabled FROM inbounds",(),True)[0],1)
+
+    def test_watchdog_honors_stop_and_restart_budget(self):
+        p = self.p
+        calls = []
+        state = ["inactive"]
+        def fake(cmd,**kw):
+            if cmd[1]=="is-active":
+                return 0,state[0],""
+            calls.append(cmd)
+            return 0,"",""
+        p.run = fake
+        p._loopback_healthy = lambda:False
+        for _ in range(4):
+            p.watch_cycle()
+        self.assertFalse(calls)
+        state[0] = "active"
+        for _ in range(6):
+            p.watch_cycle()
+        self.assertEqual(calls,[["systemctl","try-restart","sepipanel.service"]])
+        self.assertEqual(p.q("SELECT COUNT(*) FROM panel_events WHERE code='down'",(),True)[0],1)
+        p._loopback_healthy = lambda:True
+        p.watch_cycle()
+        self.assertTrue(p.q("SELECT * FROM panel_events WHERE code='up'"))
+        self.assertTrue(p._can_repair("budget",0))
+        self.assertFalse(p._can_repair("budget",30))
+        self.assertTrue(p._can_repair("budget",300))
+        self.assertTrue(p._can_repair("budget",600))
+        self.assertFalse(p._can_repair("budget",1000))
+        self.assertTrue(p._can_repair("budget",3610))
+
+    def test_monitor_api_telegram_and_redaction(self):
+        p = self.p
+        self.assertEqual(p.app.test_client().get("/ops/api/monitor").status_code,401)
+        cfg = dict(token="123456:"+"a"*35,chat="-100012345678",automatic=False,telegram=True)
+        blocked = self.web.put("/ops/api/monitor",json=cfg,headers={"X-Requested-With":"sepipanel"},
+                               environ_overrides={"REMOTE_ADDR":"192.0.2.3"})
+        self.assertEqual(blocked.status_code,400)
+        self.assertFalse(Path(p._NOTIFY_FILE).exists())
+        r = self.api("monitor",cfg,"PUT")
+        self.assertEqual(r.status_code,200)
+        self.assertEqual(Path(p._NOTIFY_FILE).stat().st_mode & 0o777,0o600)
+        p._incident("node",7,False)
+        p._incident("node",7,False)
+        p._incident("node",7,True)
+        with patch.object(p,"_send_telegram",return_value=True) as send:
+            p._flush_alerts()
+            p._flush_alerts()
+            send.assert_called_once()
+            self.assertEqual(self.api("monitor/test",{}).status_code,200)
+        logs = self.web.get("/ops/api/monitor")
+        self.assertEqual(len(logs.get_json()["events"]),2)
+        for payload in (r.data,logs.data,Path(p.DB_PATH).read_bytes()):
+            self.assertNotIn(cfg["token"].encode(),payload)
+            self.assertNotIn(cfg["chat"].encode(),payload)
+        self.assertEqual(self.api("monitor",dict(automatic=True,telegram=False),"PUT").status_code,200)
+        self.assertFalse(Path(p._NOTIFY_FILE).exists())
+
+    def test_recovery_only_for_enabled_and_confirmed_failed(self):
+        p = self.p
+        p.iface_up = lambda ib:False
+        with patch.object(p,"apply_inbound",return_value="") as apply:
+            p.monitor_cycle()
+            apply.assert_not_called()
+            p.monitor_cycle()
+            p.monitor_cycle()
+            apply.assert_called_once_with(self.ib,restart=True)
+            p.x("UPDATE inbounds SET enabled=0")
+            p._REPAIR_TIMES.clear()
+            p.monitor_cycle()
+            p.monitor_cycle()
+            self.assertEqual(apply.call_count,1)
+
+    def test_check_and_partial_result(self):
+        p = self.p
+        p.iface_up = lambda ib:True
+        p.run = lambda cmd,**kw:(0,"34010\n","")
+        r = self.api(f"inbounds/{self.ib}/check",{})
+        self.assertTrue(r.get_json()["healthy"])
+        with patch.object(p,"apply_inbound",return_value="service failure"):
+            r = self.api("v1/clients",dict(name="partial",inbounds=[self.ib],external_id="partial"))
+        self.assertEqual(r.status_code,202)
+        self.assertFalse(r.get_json()["ok"])
+        self.assertTrue(r.get_json()["partial"])
+        self.assertEqual(len(r.get_json()["clients"]),1)
+
+    def test_missing_tls_never_starts_http(self):
+        p = self.p
+        p.set_setting("tls_cert",str(self.root/"missing"))
+        p.set_setting("tls_key",str(self.root/"missing-key"))
+        with patch.object(p,"PanelServer") as server, patch.object(p.sys,"argv",["sepipanel.py"]):
+            with self.assertRaisesRegex(SystemExit,"Refusing"):
+                p.main()
+            server.assert_not_called()
+
+
+    def test_invalid_json_shape_does_not_break_other_links(self):
+        p = self.p
+        c = self.client()
+        bad = p.x("INSERT INTO inbounds(name,proto,port,xcfg,address4) VALUES('broken','vless',35555,'[]','')")
+        p.x("INSERT INTO client_inbound(client_id,inbound_id,vuuid,ip4) VALUES(?,?,'sample','')",(c["id"],bad))
+        url = "/sub/" + c["token"]
+        for fmt in ("raw","json","html"):
+            r = self.web.get(url+"?format="+fmt)
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.headers["X-Sepi-Skipped"],"1")
+            self.assertNotIn(b"broken",r.data)
+        self.assertEqual(self.web.get(url+"?format=raw&inbound="+str(bad)).status_code,503)
+
+    def test_failed_remote_stop_is_reported(self):
+        p = self.p
+        nid = p.x("INSERT INTO nodes(name,address) VALUES('remote','node.example')")
+        p.x("UPDATE inbounds SET node_id=?,proto='vless',enabled=0",(nid,))
+        ib = p.q("SELECT * FROM inbounds",(),True)
+        with patch.object(p,"node_call",return_value=(1,"","")):
+            self.assertTrue(p.apply_vless_remote(ib))
+            self.assertIn(self.ib,p.NODE_DIRTY)
+        with patch.object(p,"node_call",return_value=(0,"","")):
+            self.assertFalse(p.apply_vless_remote(ib))
+            self.assertNotIn(self.ib,p.NODE_DIRTY)
+
+    def test_watchdog_uses_live_http_and_tls_ports(self):
+        p = self.p
+        p.set_setting("panel_port",1)
+        p.set_setting("allowed_ips","192.0.2.1")
+        from threading import Thread
+        import subprocess
+        cert, key = str(self.root/"cert.pem"), str(self.root/"key.pem")
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-keyout",key,
+                        "-out",cert,"-days","1","-subj","/CN=localhost"],check=True,capture_output=True)
+        for tls in [None,(cert,key)]:
+            with p.PanelServer("127.0.0.1",0,p.app,tls) as server:
+                Thread(target=server.serve_forever,args=(.02,),daemon=True).start()
+                try:
+                    p.set_setting("watch_live",p.json.dumps(dict(port=server.server_address[1],tls=bool(tls))))
+                    self.assertTrue(p._loopback_healthy())
+                finally:
+                    server.shutdown()
+            self.assertFalse(p._loopback_healthy())
 

@@ -14,6 +14,7 @@ BRANCH="${BRANCH:-main}"
 
 DIR=/opt/sepipanel
 SVC=/etc/systemd/system/sepipanel.service
+WATCH=${SVC%.service}-watch.service
 PORT_SET="${PORT:-}"
 PORT="${PORT:-8080}"
 RAW="https://raw.githubusercontent.com/${REPO}/${BRANCH}/sepipanel.py"
@@ -21,8 +22,9 @@ RAW="https://raw.githubusercontent.com/${REPO}/${BRANCH}/sepipanel.py"
 [ "$(id -u)" -eq 0 ] || { echo "لطفاً با root اجرا کنید (sudo -i)"; exit 1; }
 
 if [ "${1:-}" = "uninstall" ]; then
+  systemctl disable --now sepipanel-watch 2>/dev/null || true
   systemctl disable --now sepipanel 2>/dev/null || true
-  rm -f "$SVC"; systemctl daemon-reload
+  rm -f "$SVC" "$WATCH"; systemctl daemon-reload
   echo "سرویس حذف شد. پوشهٔ $DIR (شامل دیتابیس) نگه داشته شد؛ برای پاک‌کردن کامل: rm -rf $DIR"
   exit 0
 fi
@@ -94,6 +96,7 @@ curl -fsSL --max-time 90 "https://raw.githubusercontent.com/${REPO}/${BRANCH}/se
 bash -n "$menu"
 grep -q '^backup_db()' "$menu"
 grep -q '^def main()' "$stage/sepipanel.py"
+grep -q '^def watch_main()' "$stage/sepipanel.py"
 FRESH=0; [ -z "$OLD_PASS" ] && FRESH=1
 if [ -n "$OLD_PASS" ] && [ "$OLD_PASS" != "ChangeMe-123" ]; then
   PASS="$OLD_PASS"
@@ -122,6 +125,18 @@ chmod 600 "$stage/sepipanel.py"
 chmod 755 "$menu"
 if [ -f "$DIR/sepipanel.db" ]; then
   bash "$menu" backup
+  /usr/bin/python3 - "$DIR/sepipanel.db" <<'CHECKTLS'
+import sqlite3, ssl, sys
+from pathlib import Path
+db = sqlite3.connect(Path(sys.argv[1]).resolve().as_uri()+"?mode=ro", uri=True)
+settings = dict(db.execute("SELECT k,v FROM settings WHERE k IN ('tls_cert','tls_key')"))
+db.close()
+if any(settings.values()):
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(settings["tls_cert"], settings["tls_key"])
+    except (OSError, ValueError, KeyError):
+        sys.exit("Configured TLS files missing or invalid. Repair TLS before update. Panel left untouched.")
+CHECKTLS
 fi
 mv -f "$stage/sepipanel.py" "$DIR/sepipanel.py"
 mv -f "$menu" /usr/local/bin/sepipanel
@@ -143,12 +158,29 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 UNIT
+cat > "$WATCH" <<UNIT
+[Unit]
+Description=SepiPanel local availability monitor
+After=network-online.target sepipanel.service
+
+[Service]
+WorkingDirectory=$DIR
+ExecStart=/usr/bin/python3 $DIR/sepipanel.py --watch
+Restart=always
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+UNIT
 systemctl daemon-reload
+systemctl enable sepipanel-watch >/dev/null 2>&1
 systemctl enable sepipanel >/dev/null 2>&1
 if [ "$FRESH" = "1" ] && [ -z "$(python3 "$DIR/sepipanel.py" --cli get path)" ]; then
   python3 "$DIR/sepipanel.py" --cli set-path random >/dev/null   # مسیر مخفی تصادفی
 fi
 systemctl restart sepipanel
+systemctl restart sepipanel-watch
 
 sleep 2
 IP="$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"

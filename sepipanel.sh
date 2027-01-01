@@ -112,6 +112,7 @@ reset_security() {
 }
 
 doctor() {
+  systemctl show sepipanel-watch -p ActiveState -p SubState -p NRestarts
   systemctl show "$SVC" -p ActiveState -p SubState -p NRestarts -p TasksCurrent -p TasksMax -p MemoryCurrent -p LimitNOFILE
   python3 - "$DIR" <<'PYEOF'
 import ast, os, socket, sqlite3, ssl, sys, time
@@ -130,6 +131,8 @@ try:
         db.close()
     port = int(cfg.get("panel_port") or defaults["PANEL_PORT"])
     tls = all(os.path.isfile(cfg.get(k) or "") for k in ("tls_cert", "tls_key"))
+    if (cfg.get("tls_cert") or cfg.get("tls_key")) and not tls:
+        sys.exit("TLS configured but at least one file is missing. Check certificate paths.")
 except Exception as exc:
     sys.exit("Cannot read local settings: " + type(exc).__name__)
 print("Version:", defaults.get("PANEL_VERSION"), "Internal TLS:", tls)
@@ -151,9 +154,16 @@ try:
             conn.sendall(b"GET /sub/diagnostic-no-user HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             with conn.makefile("rb") as stream:
                 fields = stream.readline(128).split()
+                marked = False
+                for _ in range(64):
+                    header = stream.readline(4096).strip()
+                    if not header:
+                        break
+                    if header.lower() == b"x-sepi-probe: ok":
+                        marked = True
             status = fields[1].decode("ascii") if len(fields)>1 and fields[1].isdigit() else "invalid"
             print("HTTP", status, "%.3fs" % (time.monotonic() - start))
-            sys.exit(0 if status == "404" else 1)
+            sys.exit(0 if status == "404" and marked else 1)
 except Exception as exc:
     sys.exit(phase + " failed: " + type(exc).__name__)
 PYEOF
@@ -188,7 +198,7 @@ print("Verified backup:", dest)
 PYEOF
 }
 
-restore_db() {
+restore_db() (
   local f stage db
   ls -1 /root/sepipanel-backups 2>/dev/null
   f=$(ask 'Full path of backup file to restore (empty = cancel): ')
@@ -225,6 +235,15 @@ PYEOF
     err "Backup validation failed. No changes made."
     return 1
   fi
+  # The watchdog also writes to SQLite. Pause it until the restored file is final.
+  if systemctl is-active --quiet sepipanel-watch; then
+    if ! systemctl stop sepipanel-watch; then
+      rm -rf -- "$stage"
+      err "Could not stop the monitor. No changes made."
+      return 1
+    fi
+    trap 'systemctl start sepipanel-watch || err "Check sepipanel-watch.service."' EXIT
+  fi
   if ! systemctl stop "$SVC"; then
     rm -rf -- "$stage"
     err "Could not stop panel. No changes made."
@@ -252,7 +271,7 @@ PYEOF
     err "Manual recovery required. Check $DIR and the service log."
   fi
   return 1
-}
+)
 
 
 enable_bbr() {
@@ -283,6 +302,7 @@ do_update() {
 
 do_uninstall() {
   [ "$(ask 'Remove the panel service and the sepipanel command? (y/N): ')" = "y" ] || return
+  systemctl disable --now sepipanel-watch 2>/dev/null; rm -f /etc/systemd/system/sepipanel-watch.service
   systemctl disable --now $SVC 2>/dev/null; rm -f /etc/systemd/system/sepipanel.service; systemctl daemon-reload
   ok "Service removed. Data kept in $DIR (delete with: rm -rf $DIR). VPN configs (WireGuard/OpenVPN/Xray/L2TP) are untouched."
   rm -f /usr/local/bin/sepipanel; exit 0
