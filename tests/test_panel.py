@@ -491,6 +491,8 @@ class PanelTests(unittest.TestCase):
                 opts.update(fallback_dest="8080", fallback_rules=[dict(path="/app", dest=8081, xver=1)])
             if proto=="ss":
                 opts["ss_method"] = mode
+            if mode == "ws" or (proto == "ss" and mode == next(iter(p.SS_METHODS))):
+                opts["exit"] = "warp"
             ib = self.xray_fixture(proto, 25200+n, **opts)
             p.add_or_update_link(cid, ib, {})
             ci = p.q("SELECT * FROM client_inbound WHERE inbound_id=?", (ib["id"],), True)

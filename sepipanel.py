@@ -42,7 +42,7 @@ AWG_DIR        = "/etc/amnezia/amneziawg"   # اینباندهای AmneziaWG
 DB_PATH        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sepipanel.db")
 STATS_INTERVAL = 15                      # ثانیه
 PUBLIC_URL     = ""                      # مثلا https://panel.example.com ؛ خالی = خودکار
-PANEL_VERSION  = "1.7.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
+PANEL_VERSION  = "1.8.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
 DEFAULT_REPO   = "iwasSepi/sepipanel"
 # ==========================================================================
 
@@ -1589,7 +1589,7 @@ def xray_api_port(ib):
         used = _api_ports(nid)
         used.update(r[0] for r in q("SELECT port FROM inbounds WHERE COALESCE(node_id,0)=?", (nid,)))
         if not nid:
-            used.update([RUN["port"], panel_cfg()["port"]])
+            used.update([RUN["port"], panel_cfg()["port"], WARP_PORT])
             for tor in q("SELECT port FROM tor_locs"):
                 used.update((tor[0], tor[0]+1))
         old = 0
@@ -1847,7 +1847,7 @@ def parse_vless(d, cur=None, proto="vless"):
     if net == "tcp" and port == pp and not nid:
         raise Err("این پورت را خود پنل استفاده می‌کند")
     if tor_port_clash(port, nid):
-        raise Err("این پورت برای Tor (فقط لوکال) رزرو شده؛ پورت دیگری انتخاب کنید")
+        raise Err("این پورت برای Tor یا WARP (محلی) رزرو شده؛ پورت دیگری انتخاب کنید")
     for r in q("SELECT * FROM inbounds WHERE id!=? AND port=? AND COALESCE(node_id,0)=?", (cid, port, nid)):
         if net in ib_nets(r):
             raise Err(f"پورت {port}/{net} برای اینباند «{r['name']}» استفاده شده")
@@ -2025,7 +2025,7 @@ def parse_ss(d, cur=None):
     if "tcp" in nets and port == pp and not nid:
         raise Err("این پورت را خود پنل استفاده می‌کند")
     if tor_port_clash(port, nid):
-        raise Err("این پورت برای Tor (فقط لوکال) رزرو شده؛ پورت دیگری انتخاب کنید")
+        raise Err("این پورت برای Tor یا WARP (محلی) رزرو شده؛ پورت دیگری انتخاب کنید")
     for r in q("SELECT * FROM inbounds WHERE id!=? AND port=? AND COALESCE(node_id,0)=?", (cid, port, nid)):
         for net in nets:
             if net in ib_nets(r):
@@ -2132,6 +2132,12 @@ def _parse_exit(o, strv, nid):
     o["exit"] = ""
     if not ex:
         return
+    if ex == "warp":
+        if nid:
+            raise Err("WARP فقط روی سرور محلی فعال است")
+        warp_port_check()
+        o["exit"] = ex
+        return
     if not re.fullmatch(r"tor:[a-z]{2}", ex):
         raise Err("خروجی نامعتبر است")
     if nid:
@@ -2154,6 +2160,8 @@ def tor_port_clash(port, nid=0):
     """پورت‌های محلی Tor را اینباند جدید نباید بگیرد"""
     if nid:
         return False
+    if port == WARP_PORT:
+        return True
     return any(port in (r["port"], r["port"] + 1) for r in q("SELECT port FROM tor_locs"))
 
 
@@ -2175,6 +2183,7 @@ def tor_alloc_port(cc):
     for r in q("SELECT port FROM tor_locs"):
         used |= {r["port"], r["port"] + 1}
     used.update(_api_ports(0))
+    used.add(WARP_PORT)
     p = tor_ports(cc)[0]
     for _ in range(3000):
         if p not in used and p + 1 not in used and _bindable(p) and _bindable(p + 1):
@@ -2713,14 +2722,16 @@ def xray_build(ib):
     outbounds = [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": o["domain_strategy"]}},
                  {"tag": "block", "protocol": "blackhole"}]
     tcc = tor_exit_of(o)
-    if tcc:
-        sp = tor_ports(tcc)[0]
-        outbounds = [{"tag": "tor", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": sp}},
-                     {"tag": "tor-dns", "protocol": "dns"},
+    warp = o.get("exit") == "warp"
+    proxy_tag = "warp" if warp else "tor"
+    if tcc or warp:
+        sp = WARP_PORT if warp else tor_ports(tcc)[0]
+        outbounds = [{"tag": proxy_tag, "protocol": "socks", "settings": {"address": "127.0.0.1", "port": sp}},
+                     {"tag": proxy_tag+"-dns", "protocol": "dns"},
                      {"tag": "block", "protocol": "blackhole"}]
-        rules += [{"type": "field", "inboundTag": [tag], "network": "udp", "port": "53", "outboundTag": "tor-dns"},
+        rules += [{"type": "field", "inboundTag": [tag], "network": "udp", "port": "53", "outboundTag": proxy_tag+"-dns"},
                   {"type": "field", "inboundTag": [tag], "network": "udp", "outboundTag": "block"},
-                  {"type": "field", "inboundTag": [tag], "outboundTag": "tor"}]
+                  {"type": "field", "inboundTag": [tag], "outboundTag": proxy_tag}]
     cfg_ = {"log": {"loglevel": "warning"}, "stats": {},
             "api": {"tag": "api", "services": ["StatsService", "HandlerService", "RoutingService"]},
             "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True, "statsUserOnline": True}}},
@@ -2728,7 +2739,7 @@ def xray_build(ib):
                           "settings": {"address": "127.0.0.1"}}, inbound],
             "outbounds": outbounds,
             "routing": {"domainStrategy": "AsIs", "rules": rules}}
-    if tcc:
+    if tcc or warp:
         cfg_["dns"] = {"servers": [TOR_DOH], "queryStrategy": "UseIPv4", "disableFallback": True}
     return cfg_
 
@@ -2802,7 +2813,7 @@ def _check_local_xray(cfg, path):
         return run([xray_bin(), "run", "-test", "-c", path], timeout=30)
 
     for ob in cfg.get("outbounds", ()):
-        if ob.get("tag") == "tor" and ob.get("protocol") == "socks":
+        if ob.get("tag") in ("tor","warp") and ob.get("protocol") == "socks":
             settings = ob["settings"]
             ob["settings"] = {"servers": [settings]}
             result = validate()
@@ -7390,6 +7401,382 @@ def _tor_cc(cc):
     return cc
 
 
+WARP_PORT = 40000
+
+
+def warp_port_check():
+    if (WARP_PORT in (panel_cfg()["port"], RUN["port"]) or WARP_PORT in _api_ports(0)
+            or q("SELECT id FROM inbounds WHERE port=? AND COALESCE(node_id,0)=0", (WARP_PORT,))
+            or q("SELECT port FROM tor_locs WHERE port IN (?,?)", (WARP_PORT, WARP_PORT-1))):
+        raise Err("پورت محلی 40000 تداخل دارد")
+
+
+@app.get("/api/warp")
+@auth
+def warp_test():
+    warp_port_check()
+    rc, out, _ = run(["curl", "-q", "--noproxy", "", "--socks5-hostname", "127.0.0.1:40000",
+                      "-fsS", "--max-time", "8", "https://www.cloudflare.com/cdn-cgi/trace"], timeout=10)
+    trace = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    return jsonify(connected=not rc and trace.get("warp") in ("on", "plus"),
+                   installed=bool(shutil.which("warp-cli")), country=trace.get("loc", "") if not rc else "")
+
+
+# Self-contained recovery media. Only run from a private directory on a fresh machine.
+_RESTORE = r"""#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+DIR=/opt/sepipanel
+SVC=/etc/systemd/system/sepipanel.service
+WATCH=/etc/systemd/system/sepipanel-watch.service
+[ "$(id -u)" = 0 ] && [ -d /run/systemd/system ] || exit 41
+for f in "$DIR" "$SVC" "$WATCH" /usr/local/bin/sepipanel; do
+    if [ -e "$f" ] || [ -L "$f" ]; then exit 42; fi
+done
+sha256sum --check --quiet manifest
+python3 - <<'CHECK'
+import sqlite3
+db=sqlite3.connect("sepipanel.db")
+if db.execute("pragma integrity_check").fetchall()!=[("ok",)] or db.execute("pragma foreign_key_check").fetchone():
+    raise SystemExit(43)
+CHECK
+@@FLAGS@@
+umask 022
+command -v apt-get >/dev/null || { echo "فقط Ubuntu/Debian پشتیبانی می‌شود"; exit 1; }
+export DEBIAN_FRONTEND=noninteractive
+
+echo ">> نصب پیش‌نیازها..."
+apt-get update -y
+apt-get install -y wireguard wireguard-tools iptables iproute2 python3 python3-pip python3-flask python3-qrcode python3-cryptography python3-paramiko curl ca-certificates certbot
+
+# اگر نسخه‌های apt موجود نبود، با pip نصب شود
+python3 -c "import flask" 2>/dev/null || pip3 install flask --break-system-packages
+python3 -c "import qrcode" 2>/dev/null || pip3 install qrcode --break-system-packages || true
+python3 -c "import paramiko" 2>/dev/null || apt-get install -y python3-paramiko || pip3 install paramiko --break-system-packages || true   # برای ساخت تانل BackPack با SSH
+
+if [ "${AWG:-0}" = "1" ]; then
+  echo ">> نصب AmneziaWG..."
+  apt-get install -y software-properties-common
+  add-apt-repository -y ppa:amnezia/ppa || true
+  apt-get update -y
+  apt-get install -y amneziawg amneziawg-tools || echo "نصب AmneziaWG ناموفق بود؛ ادامه بدون آن"
+fi
+
+if [ "${L2TP:-0}" = "1" ]; then
+  echo ">> نصب L2TP/IPsec..."
+  apt-get install -y xl2tpd strongswan || echo "نصب xl2tpd/strongswan ناموفق بود؛ ادامه بدون آن"
+  apt-get install -y strongswan-starter || true
+fi
+
+if [ "${OVPN:-0}" = "1" ]; then
+  echo ">> نصب OpenVPN..."
+  apt-get install -y openvpn openssl || echo "نصب openvpn ناموفق بود؛ ادامه بدون آن"
+fi
+
+if [ "${TOR:-0}" = "1" ]; then
+  echo ">> نصب Tor (برای لوکیشن‌های Tor)..."
+  apt-get install -y tor tor-geoipdb obfs4proxy || apt-get install -y tor tor-geoipdb || echo "نصب Tor ناموفق بود؛ هنگام ساخت اولین لوکیشن Tor دوباره تلاش می‌شود"
+  systemctl disable --now tor tor@default 2>/dev/null || true
+fi
+
+if [ "${XRAY:-0}" = "1" ] && [ ! -x /usr/local/bin/xray ]; then
+  echo ">> نصب Xray-core..."
+  python3 - <<'PYX' || echo "نصب Xray ناموفق بود؛ هنگام ساخت اینباند Xray (VLESS/Shadowsocks/Trojan) دوباره تلاش می‌شود"
+import platform, urllib.request, zipfile, tempfile, os, shutil
+a = {"x86_64": "64", "amd64": "64", "aarch64": "arm64-v8a", "arm64": "arm64-v8a", "armv7l": "arm32-v7a"}[platform.machine().lower()]
+d = tempfile.mkdtemp(); z = d + "/x.zip"
+urllib.request.urlretrieve(f"https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-{a}.zip", z)
+with zipfile.ZipFile(z) as f, f.open("xray") as src, open("/usr/local/bin/xray", "wb") as dst:
+    shutil.copyfileobj(src, dst)
+os.chmod("/usr/local/bin/xray", 0o755)
+PYX
+fi
+echo ">> ساخت سرویس systemd..."
+cat > "$SVC" <<UNIT
+[Unit]
+Description=SepiPanel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=$DIR
+ExecStart=/usr/bin/python3 $DIR/sepipanel.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+cat > "$WATCH" <<UNIT
+[Unit]
+Description=SepiPanel local availability monitor
+After=network-online.target sepipanel.service
+
+[Service]
+WorkingDirectory=$DIR
+ExecStart=/usr/bin/python3 $DIR/sepipanel.py --watch
+Restart=always
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable sepipanel-watch >/dev/null 2>&1
+systemctl enable sepipanel >/dev/null 2>&1
+
+umask 077
+mkdir -m 700 "$DIR"
+install -m 600 sepipanel.db sepipanel.py "$DIR/"
+install -m 755 sepipanel.sh /usr/local/bin/sepipanel
+for f in .alerts.json tls-*.pem; do
+    if [ -f "$f" ]; then install -m 600 "$f" "$DIR/"; fi
+done
+for f in backpack-*.toml; do
+    if [ -f "$f" ]; then install -m 600 "$f" "$DIR/"; fi
+done
+echo 'iwasSepi/sepipanel main' > "$DIR/.repo"
+python3 -m py_compile "$DIR/sepipanel.py"
+systemctl start sepipanel
+sleep 5
+systemctl is-active --quiet sepipanel
+systemctl start sepipanel-watch
+systemctl is-active --quiet sepipanel-watch
+cd "$DIR"
+python3 -c 'import sepipanel as p, sys; sys.exit(0 if p._loopback_healthy() else 44)'
+"""
+
+_MOVE_LOCK = threading.Lock()
+_MOVE_MENU = "/usr/local/bin/sepipanel"
+
+
+def migration_pack(folder, old="", new=""):
+    from contextlib import closing
+    from pathlib import Path
+    import tarfile
+    root = Path(folder)
+    shutil.copyfile(__file__, root/"sepipanel.py")
+    shutil.copyfile(_MOVE_MENU, root/"sepipanel.sh")
+    if os.path.isfile(_NOTIFY_FILE):
+        shutil.copyfile(_NOTIFY_FILE, root/".alerts.json")
+    for config in Path(BP_DIR).glob("*.toml"):
+        if (not config.is_symlink() and config.is_file()
+                and re.fullmatch(r"[a-zA-Z0-9_-]+\.toml", config.name)):
+            shutil.copyfile(config, root/("backpack-"+config.name))
+    flags = set()
+
+    def cert_pair(cert, key):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        names = []
+        for path, kind in ((cert, "CERTIFICATE"), (key, "(?:EC |RSA |DSA |)PRIVATE KEY")):
+            if not os.path.isfile(path) or os.path.getsize(path) > 1024*1024:
+                raise Err("فایل TLS در دسترس نیست")
+            name = "tls-"+secrets.token_hex(8)+".pem"
+            data = Path(path).read_text()
+            blocks = re.findall(r"-----BEGIN "+kind+r"-----[a-zA-Z0-9+/=\s]+-----END "+kind+r"-----", data)
+            (root/name).write_text("\n".join(blocks)+"\n")
+            names.append(name)
+        ctx.load_cert_chain(str(root/names[0]), str(root/names[1]), password="")
+        return ["/opt/sepipanel/"+n for n in names]
+
+    with closing(sqlite3.connect(DB_PATH)) as src, closing(sqlite3.connect(root/"sepipanel.db")) as db:
+        src.backup(db)
+        settings = dict(db.execute("SELECT k,v FROM settings"))
+        db.execute("DELETE FROM settings WHERE k IN ('secret_key','watch_live','watch_failures')")
+        if settings.get("tls_cert") or settings.get("tls_key"):
+            settings["tls_cert"], settings["tls_key"] = cert_pair(settings["tls_cert"], settings["tls_key"])
+            for k in ("tls_cert", "tls_key"):
+                db.execute("UPDATE settings SET v=? WHERE k=?", (settings[k], k))
+        if old and new:
+            db.execute("UPDATE inbounds SET endpoint=? WHERE endpoint=? AND COALESCE(node_id,0)=0", (new, old))
+            for k in ("public_url", "panel_domain"):
+                val = settings.get(k, "")
+                if val == old or urlsplit(val).hostname == old:
+                    db.execute("UPDATE settings SET v=? WHERE k=?", (val.replace(old, new, 1), k))
+        db.row_factory = sqlite3.Row
+        if db.execute("SELECT 1 FROM tor_locs").fetchone():
+            flags.add("TOR")
+        for ib in db.execute("SELECT * FROM inbounds WHERE COALESCE(node_id,0)=0").fetchall():
+            if is_awg(ib):
+                flags.add("AWG")
+            if is_ovpn(ib):
+                flags.add("OVPN")
+            if ib["proto"] == "l2tp":
+                flags.add("L2TP")
+            if is_vless(ib):
+                flags.add("XRAY")
+                o = xcfg_of(ib)
+                if o["security"] == "tls" and o["tls_mode"] == "files":
+                    o["tls_cert"], o["tls_key"] = cert_pair(o["tls_cert"], o["tls_key"])
+                    db.execute("UPDATE inbounds SET xcfg=? WHERE id=?", (json.dumps(o), ib["id"]))
+        db.commit()
+        db.row_factory = None
+        if db.execute("pragma integrity_check").fetchall() != [("ok",)] or db.execute("pragma foreign_key_check").fetchone():
+            raise Err("بررسی سلامت پایگاه داده ناموفق بود")
+        db.execute("PRAGMA journal_mode=DELETE")
+    (root/"restore.sh").write_text(_RESTORE.replace("@@FLAGS@@", "\n".join(k+"=1" for k in sorted(flags))))
+    files = list(root.iterdir())
+    (root/"manifest").write_text("".join(hashlib.sha256(f.read_bytes()).hexdigest()+"  "+f.name+"\n" for f in files))
+    archive = root/"panel.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        for f in files+[root/"manifest"]:
+            tar.add(f, arcname=f.name)
+    return archive
+
+
+def migration_job(j, host, port, fingerprint, credential, old):
+    from contextlib import closing
+    try:
+        j["msg"] = "بررسی هویت سرور مقصد"
+        with closing(socket.create_connection((host, port), timeout=12)) as sock, _paramiko().Transport(sock) as tr:
+            tr.start_client(timeout=15)
+            digest = hashlib.sha256(tr.get_remote_server_key().asbytes()).digest()
+            if not hmac.compare_digest(base64.b64encode(digest).decode().rstrip("="), fingerprint):
+                raise Err("اثر انگشت SSH مطابقت ندارد؛ رمز ارسال نشد")
+            j["msg"] = "ورود به مقصد"
+            tr.auth_timeout = 15
+            if credential.startswith("-----BEGIN "):
+                tr.auth_publickey("root", _pkey(credential))
+            else:
+                tr.auth_password("root", credential, fallback=False)
+            tr.set_keepalive(20)
+            remote = "/root/.sepi-"+secrets.token_hex(16)
+            with tr.open_sftp_client() as ftp, tempfile.TemporaryDirectory() as folder:
+                ftp.get_channel().settimeout(90)
+                import errno
+                for path in ("/opt/sepipanel", "/usr/local/bin/sepipanel", "/etc/systemd/system/sepipanel.service",
+                             "/etc/systemd/system/sepipanel-watch.service"):
+                    try:
+                        ftp.lstat(path)
+                    except OSError as e:
+                        if e.errno != errno.ENOENT:
+                            raise
+                    else:
+                        raise Err("مقصد از قبل پنل دارد؛ نصب متوقف شد")
+                j["msg"] = "ساخت و بررسی بسته"
+                archive = migration_pack(folder, old, host)
+                ftp.mkdir(remote, mode=0o700)
+                try:
+                    j["msg"] = "انتقال امن بسته"
+                    ftp.put(str(archive), remote+"/panel.tar.gz")
+                    j["msg"] = "نصب و کنترل سرویس‌ها روی مقصد"
+                    with tr.open_session(timeout=15) as chan:
+                        chan.settimeout(1800)
+                        chan.exec_command("cd "+remote+" && (umask 077; tar xzf panel.tar.gz && bash restore.sh) >install.log 2>&1")
+                        chan.recv(1)
+                        code = chan.recv_exit_status()
+                    if code == 42:
+                        raise Err("مقصد از قبل پنل دارد؛ نصب متوقف شد")
+                    if code:
+                        raise Err("نصب کامل نشد؛ وضعیت مقصد را بررسی کنید")
+                    j["msg"] = "هر دو سرویس فعال‌اند؛ قبل از تغییر DNS، ساب و اینباندها را تست کنید"
+                finally:
+                    with tr.open_session(timeout=10) as cleanup:
+                        cleanup.settimeout(10)
+                        cleanup.exec_command("rm -rf -- "+remote)
+                        cleanup.recv(1)
+    except Err:
+        raise
+    except Exception:
+        raise Err("خطا در مرحلهٔ "+j["msg"]) from None
+    finally:
+        _MOVE_LOCK.release()
+
+
+@app.post("/api/migrate")
+@auth
+def migrate_panel():
+    if not request.is_secure and (request.remote_addr not in ("127.0.0.1", "::1")
+                                  or urlsplit(request.host_url).hostname not in ("localhost", "127.0.0.1", "::1")):
+        raise Err("از HTTPS یا تونل محلی استفاده کنید")
+    d = body()
+    ip = request.remote_addr or "?"
+    n, t = FAILS.get(ip, (0, now()))
+    if now()-t > 300:
+        n, t = 0, now()
+    if n >= 6:
+        return jsonify(error="تلاش‌های زیاد؛ چند دقیقه بعد دوباره امتحان کنید"), 429
+    if not check_login(admin_user(), str(d.get("password") or "")):
+        FAILS[ip] = (n+1, t)
+        raise Err("رمز مدیر اشتباه است")
+    if d.get("download") is True:
+        from flask import send_file
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                stream = open(migration_pack(folder), "rb")
+            except (OSError, sqlite3.Error):
+                raise Err("بسته ساخته نشد؛ نصب منوی sepipanel، دیتابیس و TLS را بررسی کنید") from None
+            resp = send_file(stream, mimetype="application/gzip", as_attachment=True, download_name="sepipanel.tar.gz")
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+    try:
+        host = str(ipaddress.IPv4Address(str(d["host"])))
+        old = str(ipaddress.IPv4Address(str(d["old"]))) if d.get("old") else ""
+    except (ValueError, KeyError):
+        raise Err("IPv4 نامعتبر است")
+    port = num(d.get("port"), 22, 1, 65535, "SSH")
+    fp = str(d.get("fingerprint", "")).strip().split("SHA256:")[-1].rstrip("=")
+    credential = str(d.get("credential") or "")
+    if not credential or not re.fullmatch("[A-Za-z0-9+/]{43}", fp) or host == old:
+        raise Err("رمز یا کلید، مقصد و اثر انگشت SHA256 را بررسی کنید")
+    if not _MOVE_LOCK.acquire(False):
+        raise Err("یک انتقال در حال اجراست")
+    return jsonify(job=tor_job_start(migration_job, host, port, fp, credential, old))
+
+
+
+_WARP_LOCK = threading.Lock()
+
+
+def warp_setup(j):
+    with _WARP_LOCK:
+        warp_port_check()
+        if not _bindable(WARP_PORT):
+            raise Err("پورت 40000 در حال استفاده است؛ ابتدا اتصال را تست کنید")
+        if not shutil.which("warp-cli"):
+            j["msg"] = "نصب بستهٔ رسمی Cloudflare"
+            script = r"""set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+. /etc/os-release
+[[ "$ID" = ubuntu || "$ID" = debian ]]
+[[ "$VERSION_CODENAME" =~ ^[a-z]+$ ]]
+apt-get update
+apt-get install -y gnupg curl ca-certificates
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+curl -q -fsS https://pkg.cloudflareclient.com/pubkey.gpg | gpg --dearmor > "$tmp/key"
+install -m 644 "$tmp/key" /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $VERSION_CODENAME main" > /etc/apt/sources.list.d/cloudflare-client.list
+apt-get update
+apt-get install -y cloudflare-warp"""
+            if run(["bash", "-c", script], timeout=600)[0]:
+                raise Err("نصب Cloudflare WARP ناموفق بود؛ مخزن و نسخهٔ سیستم‌عامل را بررسی کنید")
+        if run(["systemctl", "enable", "--now", "warp-svc"], timeout=45)[0]:
+            raise Err("سرویس warp-svc اجرا نشد")
+        time.sleep(2)
+        cli = ["warp-cli", "--accept-tos"]
+        j["msg"] = "تنظیم پراکسی محلی"
+        if run(cli+["registration", "show"])[0] == 0:
+            raise Err("ثبت‌نام موجود تغییر نکرد؛ از تنظیمات WARP سرور حالت Proxy را فعال کنید")
+        for cmd in ("registration new", "tunnel protocol set MASQUE", "mode proxy", "connect"):
+            if run(cli+cmd.split(), timeout=60)[0]:
+                raise Err("خطای warp-cli در "+cmd)
+        j["msg"] = "درخواست اتصال ارسال شد؛ وضعیت را تست کنید"
+
+
+@app.post("/api/warp/setup")
+@auth
+def warp_install():
+    if body().get("consent") is not True:
+        raise Err("پذیرش شرایط Cloudflare الزامی است")
+    if _WARP_LOCK.locked():
+        raise Err("نصب در حال اجراست")
+    return jsonify(job=tor_job_start(warp_setup))
+
+
+
 @app.get("/api/tor")
 @auth
 def tor_state():
@@ -9776,11 +10163,12 @@ const STL={active:['فعال','ok'],disabled:['غیرفعال',''],expired:['م�
 UI.group17='<path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M8 12h8M8 16h5"/>';
 const NAV=[['home','داشبورد','pulse',''],['sta','سلامت سیستم','pulse','وضعیت لحظه‌ای سرور و وایرگارد: CPU، رم، دیسک، سرعت شبکه و اتصال‌ها.'],['cli','کاربران','users','برای هر کلاینت یک گروه اشتراک انتخاب کنید.'],['inb','اینباندها','layers','هر اینباند یک اینترفیس وایرگارد است.'],['nod','نودها','server','نود = سرور جداگانه با لوکیشن خودش. اینباندهای VLESS روی هر نود ساخته می‌شوند و همه در یک لینک ساب جمع می‌شوند.'],['adm','ادمین‌ها','admin','ادمین‌ها فقط کلاینت می‌سازند و کلاینت‌های خودشان را مدیریت می‌کنند؛ برای هرکدام حجم و زمان تعیین کنید.'],['set','تنظیمات','settings','دامنه، پورت، حساب مدیر و تنظیمات اشتراک پنل را از اینجا مدیریت کنید.']];
 NAV.push(['tun','تانل','tun','ساخت و مدیریت تانل BackPack بین سرور ایران و خارج؛ هر سمت می‌تواند همین سرور، یکی از نودها یا سرور دیگری با SSH باشد.']);
+NAV.push(['warp','WARP','globe','خروجی Cloudflare برای اینباندهای محلی Xray'],['move','مهاجرت','server','انتقال پنل به سرور تازه و تهیهٔ بستهٔ بازیابی']);
 NAV.push(['tor','Tor','tor','لوکیشن‌های Tor روی همین سرور (بدون سرور دوم): کشور را انتخاب کنید، پینگ‌ها را ببینید و با یک کلیک اینباند آن کشور را بسازید.']);
 NAV.push(['api','API و مستندات','api','اتصال پنل به ربات تلگرام یا سایت برای فروش خودکار: کلید API بسازید و طبق مستندات زیر کلاینت بسازید، تمدید کنید و لینک اشتراک را تحویل بدهید.']);
 const NAV_A=[['cli','کاربران','users','کلاینت‌های خودتان را اینجا بسازید و مدیریت کنید.'],['api','API و مستندات','api','کلید API خودتان را بسازید، سقف حجم و زمانش را کم و زیاد کنید و ربات یا سایتتان را وصل کنید؛ مصرف فقط از کلاینت‌هایی که با همان کلید ساخته می‌شوند کم می‌شود.']];
 NAV.push(['grp','گروه','group17','اینباندها را یک‌بار در گروه انتخاب و اشتراک اعضا را هم‌زمان مدیریت کنید.']);
-NAV.sort((a,b)=>['home','cli','inb','grp','nod','tun','sta','adm','api','tor','set'].indexOf(a[0])-['home','cli','inb','grp','nod','tun','sta','adm','api','tor','set'].indexOf(b[0]));
+NAV.sort((a,b)=>['home','cli','inb','grp','nod','tun','sta','adm','api','tor','warp','move','set'].indexOf(a[0])-['home','cli','inb','grp','nod','tun','sta','adm','api','tor','warp','move','set'].indexOf(b[0]));
 const isA=()=>S&&S.role==='admin';
 function fmtUp(sec){sec=Math.max(0,sec|0);const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60);return d?d+'d '+h+'h':h?h+'h '+m+'m':m+'m'}
 function statusBar(){const u=(S.panel&&S.panel.upd)||{},vl=S.inbounds.filter(i=>i.proto==='vless'||i.proto==='ss'||i.proto==='trojan'),vu=vl.filter(i=>i.up).length;
@@ -9807,7 +10195,7 @@ function statusModal(){const u=S.panel.upd||{};
   finally{btn.disabled=false;btn.textContent='بررسی دوباره'}
  }}
 
-const pageIcon={home:'layout-dashboard',sta:'activity',cli:'users',nod:'server',inb:'layers',grp:'group17',api:'key-round',adm:'shield-check',set:'settings',tor:'globe',tun:'waypoints'};
+const pageIcon={home:'layout-dashboard',sta:'activity',cli:'users',nod:'server',inb:'layers',grp:'group17',api:'key-round',adm:'shield-check',set:'settings',warp:'globe',move:'server',tor:'globe',tun:'waypoints'};
 const userDays=c=>c.expiry?Math.ceil((c.expiry-S.server.now)/86400):null;
 const near=c=>c.state==='active'&&userDays(c)>0&&userDays(c)<=3;
 const crowded=c=>c.state==='active'&&c.limit_bytes>0&&(c.up_bytes+c.down_bytes)>=c.limit_bytes*.9;
@@ -9859,7 +10247,7 @@ function render(){
  const cur=NV.find(n=>n[0]===TAB);
  const name=S.panel.user||'',notice=alerts(),phone=isA()?['cli','api']:['home','cli','nod'];
  const avatar=`<span class="avatar">${esc(name.slice(0,1).toUpperCase())}</span>`;
- const draw={home:dashHTML,cli:cliHTML,sta:staHTML,adm:admHTML,inb:inbHTML,grp:groupsHTML,nod:nodHTML,api:apiHTML,tun:tunHTML,tor:torHTML,set:setHTML};
+ const draw={home:dashHTML,cli:cliHTML,sta:staHTML,adm:admHTML,inb:inbHTML,grp:groupsHTML,nod:nodHTML,api:apiHTML,tun:tunHTML,warp:warpHTML,move:moveHTML,tor:torHTML,set:setHTML};
  const buttons=NV.map(([k,label])=>`${k==='adm'?'<div class="group">ابزارها و تنظیمات</div>':''}<button class="navitem raw ${k===TAB?'sel':''}" onclick="navTo('${k}')">${ico(pageIcon[k],20)}${label}</button>`).join('');
  $('#app').innerHTML=`<div class="studio"><aside class="rail">${mark}<div class="group">مدیریت</div>${buttons}
  <div class="spacer"></div>${isA()?'':`<button class="version raw" onclick="statusModal()">${ico('circle-check',16)}${S.panel.upd.available?'آپدیت موجود است':'نسخهٔ پنل'}<b dir="ltr">v${esc(S.panel.upd.current)}</b></button>`}
@@ -9991,6 +10379,56 @@ async function apiDel(id){if(!confirm('این کلید حذف شود؟ هر رب
 let TOR=null,TORT=null,TORQ='',TORAUTO=false;const TORBUSY={},TORMSG={},TORTEST={};
 const torC=()=>(S&&S.tor&&S.tor.countries)||[];
 const torDt=t=>t?new Date(t*1000).toLocaleString('fa-IR'):'—';
+let moveState='',warpState='',moving=false,warping=false;
+function warpHTML(){
+ return `<div class="card"><div class="ch">Cloudflare WARP</div>
+ <p>خروجی پراکسی محلی روی <bdi>127.0.0.1:40000</bdi> برای VLESS، Trojan و Shadowsocks. فقط TCP و DNS؛ بقیهٔ UDP مسدود است. قطع پراکسی باعث قطع مسیر می‌شود.</p>
+ <p class="mut">روی سرور تازه، بستهٔ رسمی و سرویس WARP نصب و در حالت Proxy تنظیم می‌شوند. اگر قبلاً ثبت‌نام کرده‌اید، حالت Proxy را روی خود سرور تنظیم کنید.</p>
+ <p id="wstatus" role="status">${esc(warpState||'وضعیت هنوز تست نشده')}</p>
+ <div class="acts"><button class="s" onclick="warpAction(true)">نصب و اتصال</button><button class="s" onclick="warpAction(false)">تست خروجی</button>
+ <button class="p" onclick="newInb({proto:'vless',x_exit:'warp',node_id:'0',x_security:'reality'})">+ اینباند WARP</button></div></div>`
+}
+async function warpAction(setup){
+ if(warping)return;
+ if(setup&&!confirm('شرایط استفاده Cloudflare WARP را می‌پذیرید و اجازه نصب بسته و ثبت‌نام روی این سرور را می‌دهید؟'))return;
+ warping=true;
+ function show(t){warpState=t;if($('#wstatus'))$('#wstatus').textContent=t}
+ try{show('در حال بررسی…');
+ if(setup){const r=await api('/warp/setup','POST',{consent:true});await torJob(r.job,show);await new Promise(r=>setTimeout(r,3000))}
+ const d=await api('/warp');show(d.connected?'اتصال WARP تأیید شد · '+d.country:d.installed?'خروجی تأیید نشد؛ وضعیت warp-cli و حالت Proxy را بررسی کنید':'پراکسی WARP شناسایی نشد')
+ }catch(e){show(e.message)}finally{warping=false}
+}
+function moveHTML(){
+ return `<div class="card"><div class="ch">انتقال به سرور تازه</div>
+ <p>سرور مقصد باید Debian یا Ubuntu با دسترسی root باشد. پنل مبدأ فعال می‌ماند. تغییرات بعد از تهیهٔ بسته منتقل نمی‌شوند.</p>
+ <div class="g2">${[['host','IPv4 مقصد'],['port','پورت SSH'],['old','IPv4 قبلی برای جایگزینی (اختیاری)'],['fingerprint','اثر انگشت کلید SSH مقصد (SHA256)']].map(([k,l])=>`<div class="fg"><label for="m${k}">${l}</label><input id="m${k}" dir="ltr" value="${k==='port'?'22':''}"></div>`).join('')}</div>
+ <p class="mut sm">در کنسول معتبر مقصد اجرا کنید و بخش SHA256 را کپی کنید.</p>
+ <code dir="ltr" style="overflow-wrap:anywhere">ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>
+ <div class="fg"><label for="mcredential">رمز root یا کلید خصوصی بدون گذرواژه</label><textarea dir="ltr" autocomplete="off" spellcheck="false" style="-webkit-text-security:disc" id="mcredential"></textarea></div>
+ <div class="fg"><label for="mpassword">رمز مدیر اصلی پنل برای انتقال یا دانلود</label><input id="mpassword" type="password" autocomplete="off"></div>
+ <p class="mut">فقط از HTTPS یا تونل محلی استفاده کنید. بسته شامل کلیدها و رمزهاست؛ پیش از خرابی، آن را در فضای رمزگذاری‌شده خارج از سرور نگه دارید.</p>
+ <div class="acts"><button class="p" onclick="moveRun(false)">نصب و انتقال</button><button class="s" onclick="moveRun(true)">دانلود بستهٔ بازیابی</button></div>
+ <p role="status" id="mstatus">${esc(moveState)}</p>
+ <p class="mut sm">پس از انتقال، فایروال، دسترسی پنل، DNS، تمدید TLS، تونل‌ها و ثبت‌نام WARP را جداگانه بررسی کنید. بازیابی آفلاین طبق راهنمای GitHub انجام می‌شود.</p></div>`
+}
+async function moveRun(download){
+ if(moving)return;
+ if(!window.isSecureContext)return toast('ابتدا از HTTPS یا localhost وارد شوید',1);
+ if(!download&&!confirm('همه اطلاعات و کلیدهای پنل به این سرور مورد اعتماد منتقل و سرویس‌ها فعال شوند؟'))return;
+ const value=k=>$('#m'+k).value;
+ const data={download,password:value('password')};
+ if(!download)for(const k of ['host','port','old','fingerprint','credential'])data[k]=value(k);
+ $('#mpassword').value=$('#mcredential').value='';moving=true;
+ function show(t){moveState=t;if($('#mstatus'))$('#mstatus').textContent=t}
+ try{show('در حال آماده‌سازی…');
+ if(download){
+ const r=await fetch(BASE+'/api/migrate',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'sepipanel'},body:JSON.stringify(data)});
+ if(!r.ok||!r.headers.get('content-type')?.includes('gzip'))throw Error((await r.json()).error||'خطای دانلود');
+ const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='sepipanel.tar.gz';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);show('بسته آماده شد؛ ذخیره شدن فایل را بررسی کنید')
+ }else{const r=await api('/migrate','POST',data);await torJob(r.job,show)}
+ }catch(e){show(e.message)}finally{moving=false}
+}
+
 function torHTML(){setTimeout(torLoad,0);
  return `<div class="bar2"><span class="mut sm">هر کشور یک «لوکیشن» است که روی همین سرور با Tor ساخته می‌شود (بدون سرور دوم). یک کشور را انتخاب کنید و «ساخت لوکیشن» را بزنید؛ بقیه‌اش خودکار است. توجه: فقط TCP کار می‌کند (UDP/QUIC بلاک می‌شود)، سرعت کمتر و پینگ بیشتر از اتصال مستقیم است.</span>
  <div class="acts"><button class="s" onclick="torBridgeModal()">Bridge</button><button class="p" onclick="torScan()">اسکن کشورها و پینگ</button></div></div>
@@ -10291,7 +10729,7 @@ const INB=[{s:'اصلی',tab:'پایه'},
  {k:'address6',l:'آدرس سرور IPv6 (اختیاری)',ph:'fd42:42:0::1/64',h:'خالی = بدون IPv6',p:'wg'},
  {k:'private_key',l:'کلید خصوصی سرور',h:'خالی = ساخت خودکار (در ویرایش: خالی = بدون تغییر)',p:'wg'},
  {k:'regen_keys',l:'ساخت دوباره کلید سرور / CA (کلاینت‌ها باید کانفیگ جدید بگیرند)',t:'check',edit:1,p:'wg ovpn vless ss trojan'},
- {k:'x_exit',l:'خروجی ترافیک (لوکیشن)',t:'select',p:'vless ss trojan',w:'node_id=0',opts:()=>[['','مستقیم از همین سرور (پیش‌فرض)'],...torC().map(([c,n,f])=>['tor:'+c,`${f} Tor — خروج از ${n}`])],h:'Tor: ترافیک کاربران از شبکهٔ Tor و با آی‌پی خروجی همان کشور می‌رود (روی همین سرور، بدون سرور دیگر). فقط TCP کار می‌کند (UDP/QUIC بلاک می‌شود) و سرعت کمتر/پینگ بیشتر است. برای دیدن پینگ کشورها به تب «Tor» بروید.'},
+ {k:'x_exit',l:'خروجی ترافیک (لوکیشن)',t:'select',p:'vless ss trojan',w:'node_id=0',opts:()=>[['','مستقیم از همین سرور (پیش‌فرض)'],['warp','Cloudflare WARP • TCP'],...torC().map(([c,n,f])=>['tor:'+c,`${f} Tor — خروج از ${n}`])],h:'Tor: ترافیک کاربران از شبکهٔ Tor و با آی‌پی خروجی همان کشور می‌رود (روی همین سرور، بدون سرور دیگر). فقط TCP کار می‌کند (UDP/QUIC بلاک می‌شود) و سرعت کمتر/پینگ بیشتر است. برای دیدن پینگ کشورها به تب «Tor» بروید.'},
  {s:'پروکسی تلگرام',tab:'تلگرام',p:'mtproto'},
  {k:'m_access',l:'نوع دسترسی',t:'select',lock:1,opts:[['personal','اختصاصی · یک کلید برای هر کلاینت'],['shared','عمومی · یک لینک مشترک']],h:'پس از ساخت ثابت است. برای فروش اشتراک، حالت اختصاصی را انتخاب کنید.'},
  {t:'html',w:'m_access=personal',html:'<p class="mut">از بخش کلاینت‌ها کاربر اضافه کنید. لینک و QR در اشتراک او ظاهر می‌شود. تغییر کلیدها اتصال‌های این پروکسی را لحظه‌ای قطع می‌کند.</p>'},
@@ -10895,7 +11333,7 @@ async function restartPanel(){if(!confirm('پنل ری‌استارت می‌ش�
 function issueCert(){toast('در حال گرفتن گواهی… (تا ۲ دقیقه)');act(()=>api('/panel/cert','POST',{domain:$('#p_dom').value,email:$('#p_mail').value}),'گواهی ساخته شد؛ پنل را ری‌استارت کنید')}
 async function saveAcct(){try{await api('/panel/account','POST',{current:$('#a_cur').value,user:$('#a_user').value,password:$('#a_new').value});toast('ذخیره شد');$('#a_cur').value='';$('#a_new').value='';await load()}catch(e){toast(e.message,1)}}
 setInterval(()=>{if(S&&S.probe_pending&&TAB==='inb'&&!document.hidden&&!$('.ov')&&!selecting)load(true)},3000);
-load();setInterval(()=>{if(S&&!document.hidden&&TAB!=='set'&&!document.querySelector('.ov')&&TAB!=='tun'&&TAB!=='sta'&&document.activeElement!==$('#cq')&&!selecting)load(true)},20000);
+load();setInterval(()=>{if(S&&!document.hidden&&!['set','move','warp'].includes(TAB)&&!document.querySelector('.ov')&&TAB!=='tun'&&TAB!=='sta'&&document.activeElement!==$('#cq')&&!selecting)load(true)},20000);
 </script></body></html>"""
 
 

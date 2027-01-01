@@ -947,3 +947,69 @@ systemctl(){ echo "$1" >> calls; if [ "$1" = is-active ] && [ "$FAIL" = 1 ]; the
         self.assertEqual(self.web.get(u+"/custom").get_json(),[])
         self.assertFalse(self.web.get(f"/ops/api/v1/clients/{c['id']}").get_json()["client"]["custom_sub_url"])
 
+
+    def test_move_snapshot(self):
+        import sqlite3
+        import tarfile
+        import subprocess
+        p = self.p
+        p._MOVE_MENU = str(Path(__file__).resolve().parents[1]/"sepipanel.sh")
+        p.x("UPDATE inbounds SET endpoint='192.0.2.1'")
+        self.client()
+        with tempfile.TemporaryDirectory() as folder:
+            pack = p.migration_pack(folder,"192.0.2.1","192.0.2.2")
+            with tarfile.open(pack) as tf:
+                self.assertIn("sepipanel.db",tf.getnames())
+            subprocess.run(["bash","-n","restore.sh"],cwd=folder,check=True)
+            subprocess.run(["sha256sum","-c","--quiet","manifest"],cwd=folder,check=True)
+            db = sqlite3.connect(Path(folder)/"sepipanel.db")
+            self.assertEqual(db.execute("SELECT endpoint FROM inbounds").fetchone()[0],"192.0.2.2")
+            self.assertEqual(db.execute("SELECT count(*) FROM clients").fetchone()[0],1)
+            self.assertFalse(db.execute("SELECT v FROM settings WHERE k='secret_key'").fetchone())
+            db.close()
+        self.assertEqual(p.q("SELECT endpoint FROM inbounds",(),True)[0],"192.0.2.1")
+        self.assertTrue(p.setting("secret_key"))
+        self.assertNotEqual(self.api("migrate",dict(password="bad",download=True)).status_code,200)
+        resp=self.api("migrate",dict(password=p.ADMIN_PASS,download=True))
+        self.assertEqual(resp.status_code,200)
+        resp.close()
+
+    def test_move_host_key_before_auth(self):
+        p=self.p
+        with patch.object(p.socket,"create_connection"), patch.object(p,"_paramiko") as pm:
+            tr=pm.return_value.Transport.return_value.__enter__.return_value
+            tr.get_remote_server_key.return_value.asbytes.return_value=b"other"
+            p._MOVE_LOCK.acquire()
+            with self.assertRaises(p.Err):
+                p.migration_job({},"192.0.2.1",22,"a"*43,"example","")
+            tr.auth_password.assert_not_called()
+            self.assertFalse(p._MOVE_LOCK.locked())
+
+    def test_warp_trace_and_guard(self):
+        p=self.p
+        self.assertNotEqual(self.api("warp/setup",{}).status_code,200)
+        p.run=lambda *a,**kw:(0,"warp=on\nloc=DE","")
+        self.assertTrue(self.web.get("/ops/api/warp").get_json()["connected"])
+        with self.assertRaises(p.Err):
+            p._parse_exit({},lambda k:"warp",2)
+        p.x("UPDATE inbounds SET port=40000")
+        with self.assertRaises(p.Err):
+            p.warp_port_check()
+
+    def test_warp_setup_stops_before_connect_if_mode_fails(self):
+        p=self.p
+        cmds=[]
+        def run(cmd, **kwargs):
+            cmds.append(cmd)
+            return (int(cmd[-2:] in (["registration","show"],["mode","proxy"])), "", "")
+        p.run=run
+        with patch.object(p,"_bindable",return_value=True), patch.object(p.shutil,"which",return_value="/bin/warp-cli"), patch.object(p.time,"sleep"):
+            with self.assertRaises(p.Err):
+                p.warp_setup({})
+        self.assertEqual(cmds[-1][-2:],["mode","proxy"])
+
+    def test_migration_requires_secure_origin(self):
+        response=self.web.post("/ops/api/migrate",json={"password":self.p.ADMIN_PASS,"download":True},
+                               headers={"X-Requested-With":"sepipanel"},environ_overrides={"REMOTE_ADDR":"192.0.2.1"})
+        self.assertEqual(response.status_code,400)
+        self.assertIn("HTTPS",response.get_json()["error"])
