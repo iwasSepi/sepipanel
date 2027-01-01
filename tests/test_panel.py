@@ -500,3 +500,29 @@ class PanelTests(unittest.TestCase):
                     result = subprocess.run([exe, "run", "-test", "-c", str(output)],
                                             capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with self.subTest(proto=proto, mode=mode, side="tor-server"):
+                options = dict(p.xcfg_of(ib), exit="tor:de")
+                candidate = dict(ib, xcfg=json.dumps(options))
+                cfg = p.xray_build(candidate)
+                with patch.object(p, "xray_bin", return_value=exe):
+                    code, out, err = p._check_local_xray(cfg, str(output))
+                self.assertEqual(code, 0, out+err)
+                self.assertEqual(json.loads(output.read_text()), cfg)
+                self.assertEqual(cfg["outbounds"][0]["protocol"],"socks")
+
+    def test_certificate_refresh_without_restart(self):
+        p = self.p
+        cert = self.folder / "new.pem"
+        cert.write_text("not yet complete")
+        with p.PanelServer("127.0.0.1", 0, p.app, (self.cert,self.key)) as server:
+            original = server.ssl_context
+            with patch.object(p,"_WEB_SERVER",server), patch.object(p,"tls_files",return_value=(str(cert),self.key)):
+                with self.assertLogs(p.log,"WARNING"):
+                    p.check_cert()
+                self.assertIs(server.ssl_context,original)
+                cert.write_bytes(Path(self.cert).read_bytes())
+                p.check_cert()
+                self.assertIsNot(server.ssl_context,original)
+                good = server.ssl_context
+                p.check_cert()
+                self.assertIs(server.ssl_context,good)

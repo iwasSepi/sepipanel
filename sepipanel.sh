@@ -189,14 +189,71 @@ PYEOF
 }
 
 restore_db() {
+  local f stage db
   ls -1 /root/sepipanel-backups 2>/dev/null
   f=$(ask 'Full path of backup file to restore (empty = cancel): ')
-  [ -f "$f" ] || { [ -n "$f" ] && err "File not found"; return; }
-  systemctl stop $SVC
-  cp "$DIR/sepipanel.db" "$DIR/sepipanel.db.before-restore" 2>/dev/null
-  cp "$f" "$DIR/sepipanel.db"; chmod 600 "$DIR/sepipanel.db"
-  systemctl start $SVC && ok "Restored."
+  [ -n "$f" ] || return 0
+  [ -f "$f" ] || { err "File not found"; return 1; }
+  db="$DIR/sepipanel.db"
+  stage=$(mktemp -d "$DIR/.restore.XXXXXXXX") || return 1
+  # Validate a consistent copy before taking the running panel offline.
+  if ! python3 - "$f" "$stage/restore.db" "$db" <<'PYEOF'
+import os, sqlite3, sys, time
+from contextlib import closing
+from pathlib import Path
+
+source, target, live = map(Path, sys.argv[1:])
+if live.exists() and source.samefile(live):
+    sys.exit("Choose a backup, not the running database.")
+deadline = time.monotonic() + 120
+def progress(status, left, total):
+    if time.monotonic() > deadline:
+        raise TimeoutError("Restore timed out")
+with closing(sqlite3.connect(source.resolve().as_uri()+"?mode=ro", uri=True, timeout=5)) as db:
+    with closing(sqlite3.connect(str(target))) as copy:
+        os.chmod(target, 0o600)
+        db.backup(copy, pages=256, progress=progress)
+        copy.execute("PRAGMA journal_mode=DELETE")
+        for query in ("SELECT k,v FROM settings", "SELECT id,name,token FROM clients",
+                      "SELECT id,name,port FROM inbounds", "SELECT client_id,inbound_id FROM client_inbound"):
+            copy.execute(query+" LIMIT 1")
+        if copy.execute("PRAGMA quick_check").fetchall() != [("ok",)] or copy.execute("PRAGMA foreign_key_check").fetchone():
+            sys.exit("Database integrity check failed.")
+PYEOF
+  then
+    rm -rf -- "$stage"
+    err "Backup validation failed. No changes made."
+    return 1
+  fi
+  if ! systemctl stop "$SVC"; then
+    rm -rf -- "$stage"
+    err "Could not stop panel. No changes made."
+    return 1
+  fi
+  if [ -e "$db-wal" ] || [ -e "$db-journal" ] || [ -e "$db-shm" ] ||
+     ! cp -- "$db" "$stage/previous.db" || ! chmod 600 "$stage/previous.db" ||
+     ! mv -fT -- "$stage/previous.db" "$db.before-restore" ||
+     ! mv -fT -- "$stage/restore.db" "$db"; then
+    rm -rf -- "$stage"
+    systemctl start "$SVC"
+    err "Restore cancelled. Check database files and disk space."
+    return 1
+  fi
+  rm -rf -- "$stage"
+  if systemctl start "$SVC" && sleep 2 && systemctl is-active --quiet "$SVC"; then
+    ok "Restored. Previous database: $db.before-restore"
+    return 0
+  fi
+  err "Panel failed to start. Attempting to restore the previous database."
+  if systemctl stop "$SVC" && [ ! -e "$db-wal" ] && [ ! -e "$db-journal" ] && [ ! -e "$db-shm" ] &&
+     mv -fT -- "$db.before-restore" "$db" && systemctl start "$SVC"; then
+    err "Previous database restored."
+  else
+    err "Manual recovery required. Check $DIR and the service log."
+  fi
+  return 1
 }
+
 
 enable_bbr() {
   if sysctl net.ipv4.tcp_congestion_control 2>/dev/null | grep -q bbr; then ok "BBR is already enabled."; return; fi

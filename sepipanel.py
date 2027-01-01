@@ -19,6 +19,8 @@ SepiPanel — پنل مدیریت WireGuard (تک‌فایل)
 """
 import uuid, urllib.request, zipfile, tempfile, string, os, re, io, sys, json, time, html, base64, secrets, sqlite3, hmac, hashlib, shutil, socket, ssl, ipaddress, subprocess, threading, logging, collections, platform, shlex
 from urllib.parse import quote, urlsplit
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from functools import wraps
 from werkzeug.serving import ThreadedWSGIServer, WSGIRequestHandler
 
@@ -39,7 +41,7 @@ AWG_DIR        = "/etc/amnezia/amneziawg"   # اینباندهای AmneziaWG
 DB_PATH        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sepipanel.db")
 STATS_INTERVAL = 15                      # ثانیه
 PUBLIC_URL     = ""                      # مثلا https://panel.example.com ؛ خالی = خودکار
-PANEL_VERSION  = "1.4.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
+PANEL_VERSION  = "1.4.1"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
 DEFAULT_REPO   = "iwasSepi/sepipanel"
 # ==========================================================================
 
@@ -169,6 +171,23 @@ except OSError:
     pass
 
 
+_db.execute("CREATE INDEX IF NOT EXISTS ix_links_inbound ON client_inbound(inbound_id, client_id)")
+_db.execute("CREATE INDEX IF NOT EXISTS ix_clients_key ON clients(key_id)")
+
+
+@contextmanager
+def transaction():
+    """Only local writes. Keep service operations and certificate signing outside the lock."""
+    with LOCK:
+        _db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            _db.commit()
+        except BaseException:
+            _db.rollback()
+            raise
+
+
 def q(sql, a=(), one=False):
     with LOCK:
         rows = _db.execute(sql, a).fetchall()
@@ -206,7 +225,10 @@ def num(v, d=0, lo=None, hi=None, label="مقدار"):
     if v is None or v == "":
         return d
     try:
-        n = int(float(v))
+        value = Decimal(str(v))
+        if not value.is_finite() or not -2**63 <= value < 2**63 or value != value.to_integral_value():
+            raise ValueError
+        n = int(value)
     except Exception:
         raise Err(f"{label} نامعتبر است")
     if (lo is not None and n < lo) or (hi is not None and n > hi):
@@ -579,6 +601,8 @@ def parse_ovpn(d, cur=None):
     transport = str(g("transport") or "udp")
     if transport not in ("udp", "tcp"):
         raise Err("ترنسپورت باید udp یا tcp باشد")
+    if transport == "tcp" and port in (RUN["port"], panel_cfg()["port"]):
+        raise Err("پورت TCP برای پنل رزرو شده است")
     cipher = str(g("cipher") or "AES-256-GCM")
     if cipher not in OVPN_CIPHERS:
         raise Err("رمزنگاری نامعتبر است")
@@ -600,6 +624,7 @@ def parse_ovpn(d, cur=None):
     if nat and not re.fullmatch(r"[A-Za-z0-9_.\-]{1,15}", nat):
         raise Err("نام اینترفیس خروجی نامعتبر است")
     if cur and cur["pki"] and not d.get("regen_keys"):
+        settings["keytype"] = old["keytype"]
         pki = cur["pki"]
     else:
         pki = json.dumps(ovpn_make_pki(name, kt))
@@ -621,8 +646,9 @@ def parse_l2tp(d, cur=None):
         raise Err("این نام قبلاً استفاده شده")
     if q("SELECT 1 FROM inbounds WHERE proto='l2tp' AND id!=?", (cid,), True):
         raise Err("فقط یک اینباند L2TP می‌توان ساخت (یک سرویس xl2tpd/IPsec روی سرور)؛ کلاینت‌های بیشتر را به همان اضافه کنید")
-    if q("SELECT 1 FROM inbounds WHERE port=1701 AND id!=?", (cid,), True):
-        raise Err("پورت 1701 برای اینباند دیگری استفاده شده")
+    for used in q("SELECT * FROM inbounds WHERE port IN (500,4500,1701) AND id!=? AND COALESCE(node_id,0)=0", (cid,)):
+        if "udp" in ib_nets(used):
+            raise Err(f"پورت UDP {used['port']} برای اینباند دیگری استفاده شده")
     try:
         a4 = ipaddress.ip_interface(str(d.get("address4", "")).strip())
         assert a4.version == 4 and a4.network.prefixlen <= 29
@@ -659,6 +685,8 @@ def _ib_node(d, cur=None):
 
 
 def parse_inbound(d, cur=None):
+    if any(k in d and not isinstance(d[k], dict) for k in ("xcfg", "ovpn", "obf")):
+        raise Err("ساختار تنظیمات اینباند نامعتبر است")
     proto = cur["proto"] if cur else str(d.get("proto") or "wg")
     nid = _ib_node(d, cur) if proto in ("vless", "ss", "trojan") else 0        # نود فقط برای VLESS/Shadowsocks/Trojan (Xray) معنی دارد
     o = _parse_inbound_core(d, cur)
@@ -712,6 +740,10 @@ def _parse_inbound_core(d, cur=None):
             if cur["address6"] and a6 and ipaddress.ip_interface(cur["address6"]).network != a6.network:
                 raise Err("تا وقتی کلاینت دارد، ساب‌نت IPv6 قابل تغییر نیست")
             used = {r["ip4"] for r in q("SELECT ip4 FROM client_inbound WHERE inbound_id=?", (cid,))}
+            if a6 and q("SELECT 1 FROM client_inbound WHERE inbound_id=? AND ip6=?", (cid, str(a6.ip)), True):
+                raise Err("IPv6 سرور با آدرس یکی از کلاینت‌ها یکی است")
+            if a6 and not cur["address6"] and len(used) > a6.network.num_addresses - 2:
+                raise Err("تعداد آدرس‌های IPv6 برای کاربران این اینباند کافی نیست")
             if str(a4.ip) in used:
                 raise Err("IP سرور با IP یکی از کلاینت‌ها یکی است")
     priv = str(d.get("private_key", "") or "").strip()
@@ -920,7 +952,9 @@ STATE_FA = {"active": "فعال", "expired": "منقضی", "limit": "حجم تم
 def link_remark(c, ci, ib):
     """نام داینامیک هر کانفیگ در اپ کلاینت (مثلاً «🟢 آلمان | 12.3 GB | 20 روز»)؛ قالبش از تنظیمات است. قالب خالی = نام ساده"""
     plain = f"{c['name']}-{ib['name']}"
-    tpl = setting("sub_remark", SUB_REMARK_DEFAULT)
+    tpl = getattr(g, "list_remark", None) if g else None
+    if tpl is None:
+        tpl = setting("sub_remark", SUB_REMARK_DEFAULT)
     if not tpl:
         return plain
     st = client_state(c)
@@ -1734,6 +1768,10 @@ def parse_bridges(txt):
             ln = ln[7:].strip()
         if not _BR_RE.fullmatch(ln) or len(ln) > 400:
             raise Err(f"Bridge نامعتبر است (فقط obfs4 یا bridge ساده پشتیبانی می‌شود): {ln[:60]}")
+        address = ln.split()[1 if ln.startswith("obfs4 ") else 0]
+        host, _, port = address.rpartition(":")
+        if not _is_ip(host) or not 1 <= int(port) <= 65535:
+            raise Err("نشانی یا پورت Bridge معتبر نیست")
         out.append(ln)
     if len(out) > 20:
         raise Err("حداکثر ۲۰ bridge")
@@ -2210,7 +2248,7 @@ def xray_build(ib):
     tcc = tor_exit_of(o)
     if tcc:
         sp = tor_ports(tcc)[0]
-        outbounds = [{"tag": "tor", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": sp}]}},
+        outbounds = [{"tag": "tor", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": sp}},
                      {"tag": "tor-dns", "protocol": "dns"},
                      {"tag": "block", "protocol": "blackhole"}]
         rules += [{"type": "field", "inboundTag": [tag], "network": "udp", "port": "53", "outboundTag": "tor-dns"},
@@ -2290,6 +2328,24 @@ def xray_fw(ib, add):
             run(["iptables", "-D"] + r, timeout=8)
 
 
+def _check_local_xray(cfg, path):
+    """Keep the exact document accepted by the installed binary, including older SOCKS formats."""
+    def validate():
+        write_file(path, json.dumps(cfg, indent=2, ensure_ascii=False), 0o600, backup=False)
+        return run([xray_bin(), "run", "-test", "-c", path], timeout=30)
+
+    for ob in cfg.get("outbounds", ()):
+        if ob.get("tag") == "tor" and ob.get("protocol") == "socks":
+            settings = ob["settings"]
+            ob["settings"] = {"servers": [settings]}
+            result = validate()
+            if result[0] == 0:
+                return result
+            ob["settings"] = settings
+            break
+    return validate()
+
+
 def apply_vless(ib, restart=False):
     if ib_node(ib):
         return apply_vless_remote(ib, restart)
@@ -2316,10 +2372,13 @@ def apply_vless(ib, restart=False):
     except Exception:
         old = None
     os.makedirs(XRAY_DIR, exist_ok=True)
-    write_file(path, json.dumps(cfg, indent=2, ensure_ascii=False), 0o600, backup=False)
-    rc, o_, e_ = run([xray_bin(), "run", "-test", "-c", path], timeout=30)
-    if rc != 0:
-        return f"{name}: کانفیگ Xray معتبر نیست — {(e_ or o_).strip()[-300:]}"
+    # The service may be restarted at any time. Only publish a validated file.
+    with tempfile.TemporaryDirectory(dir=XRAY_DIR) as stage:
+        tmp_cfg = os.path.join(stage, "check.json")
+        rc, o_, e_ = _check_local_xray(cfg, tmp_cfg)
+        if rc != 0:
+            return f"{name}: کانفیگ Xray معتبر نیست — {(e_ or o_).strip()[-300:]}"
+        os.replace(tmp_cfg, path)
     ensure_xray_unit()
     if ib["auto_rules"]:
         xray_fw(ib, True)
@@ -2333,7 +2392,7 @@ def apply_vless(ib, restart=False):
         if old_ids - new_ids:
             need = True          # حذف کاربر → ری‌استارت تا اتصال‌های بازِ او قطع شود
         elif new_ids - old_ids:
-            tmp = path + ".add"
+            tmp = path + ".add.json"
             add = xray_adu_payload(cfg, [u for u in new if _ukey(u) not in old_ids])
             write_file(tmp, json.dumps(add), 0o600, backup=False)
             rc, _, _ = run([xray_bin(), "api", "adu", f"-s=127.0.0.1:{cfg['inbounds'][0]['port']}", tmp], timeout=15)
@@ -2367,22 +2426,42 @@ def vless_teardown(ib):
         pass
 
 
+def _account_traffic(cid, up, down):
+    """Charge the same delta to the client, owner and issuing API key."""
+    if (not up and not down) or min(up, down) < 0 or up + down >= 2**63:
+        return
+    with transaction():
+        x("UPDATE clients SET up_bytes=up_bytes+?, down_bytes=down_bytes+? WHERE id=?", (up, down, cid))
+        x("UPDATE admins SET used_bytes=used_bytes+? WHERE id=(SELECT owner_id FROM clients WHERE id=?)",
+          (up + down, cid))
+        x("UPDATE api_keys SET used_bytes=used_bytes+? WHERE id=(SELECT key_id FROM clients WHERE id=?)",
+          (up + down, cid))
+
+
 def _vless_ingest(ib, out):
     """خروجی «xray api statsquery» یک اینباند را به مصرف کلاینت‌ها اضافه می‌کند (هم لوکال، هم نود)"""
     try:
         stats = json.loads(out).get("stat") or []
     except Exception:
         return
+    if not isinstance(stats, list):
+        return
     per = {}
-    for s_ in stats:
-        m = re.fullmatch(r"user>>>(\d+)-(\d+)@sp>>>traffic>>>(uplink|downlink)", s_.get("name", ""))
-        if m and int(m.group(2)) == ib["id"]:
-            per.setdefault(int(m.group(1)), [0, 0])[0 if m.group(3) == "uplink" else 1] += int(s_.get("value") or 0)
-    for cid_, (up_, dn_) in per.items():
-        if up_ or dn_:
-            x("UPDATE clients SET up_bytes=up_bytes+?, down_bytes=down_bytes+?, last_seen=? WHERE id=?", (up_, dn_, now(), cid_))
-            x("UPDATE client_inbound SET last_hs=? WHERE client_id=? AND inbound_id=?", (now(), cid_, ib["id"]))
-            x("UPDATE admins SET used_bytes=used_bytes+? WHERE id=(SELECT owner_id FROM clients WHERE id=?)", (up_ + dn_, cid_))
+    for item in stats:
+        if not isinstance(item, dict):
+            continue
+        m = re.fullmatch(r"user>>>([0-9]{1,19})-([0-9]{1,19})@sp>>>traffic>>>(uplink|downlink)", str(item.get("name", "")))
+        value = str(item.get("value", ""))
+        if not m or int(m[2]) != ib["id"] or not re.fullmatch("[0-9]{1,19}", value):
+            continue
+        cid = int(m[1])
+        if 0 < cid < 2**63:
+            per.setdefault(cid, [0, 0])[0 if m[3] == "uplink" else 1] += int(value)
+    for cid, (up, down) in per.items():
+        if 0 < up + down < 2**63:
+            _account_traffic(cid, up, down)
+            x("UPDATE clients SET last_seen=? WHERE id=?", (now(), cid))
+            x("UPDATE client_inbound SET last_hs=? WHERE client_id=? AND inbound_id=?", (now(), cid, ib["id"]))
 
 
 def collect_vless_stats():
@@ -2684,11 +2763,14 @@ def ovpn_status(ib):
     p = f"{OVPN_RUN}/status-{ib['name']}.log"
     try:
         if time.time() - os.path.getmtime(p) > 40:
-            return {}
+            return None
     except OSError:
-        return {}
+        return None
     out = {}
-    for ln in (_read(p) or "").splitlines():
+    text = _read(p) or ""
+    if not text.rstrip().endswith("END"):
+        return None  # Missing or still being written, not a confirmed disconnect.
+    for ln in text.splitlines():
         if ln.startswith("CLIENT_LIST,"):
             f = ln.split(",")
             if len(f) > 6:
@@ -2758,6 +2840,8 @@ def ovpn_teardown(ib):
 def collect_ovpn_stats():
     for ib in q("SELECT * FROM inbounds WHERE enabled=1 AND proto='ovpn'"):
         cur = ovpn_status(ib)
+        if cur is None:
+            continue
         for r in q("SELECT * FROM client_inbound WHERE inbound_id=? AND ovpn_cn!=''", (ib["id"],)):
             s_ = cur.get(r["ovpn_cn"])
             if not s_:
@@ -2770,10 +2854,7 @@ def collect_ovpn_stats():
             x("UPDATE client_inbound SET last_rx=?, last_tx=?, last_hs=?, endpoint=? WHERE client_id=? AND inbound_id=?",
               (rx, tx, now(), real, r["client_id"], ib["id"]))
             x("UPDATE clients SET last_seen=? WHERE id=?", (now(), r["client_id"]))
-            if drx or dtx:
-                x("UPDATE clients SET up_bytes=up_bytes+?, down_bytes=down_bytes+? WHERE id=?", (drx, dtx, r["client_id"]))
-                x("UPDATE admins SET used_bytes=used_bytes+? WHERE id=(SELECT owner_id FROM clients WHERE id=?)",
-                  (drx + dtx, r["client_id"]))
+            _account_traffic(r["client_id"], drx, dtx)
 
 
 # ------------------------------ L2TP/IPsec (xl2tpd + strongSwan) ------------------------------
@@ -2803,12 +2884,9 @@ def write_file(path, content, mode=0o600, backup=True):
             shutil.copy2(path, path + ".orig")
         except OSError:
             pass
-    um = os.umask(0o077)
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
-    finally:
-        os.umask(um)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
     os.chmod(path, mode)
     return True
 
@@ -3022,10 +3100,8 @@ def collect_l2tp_stats():
         x("UPDATE client_inbound SET last_rx=?, last_tx=?, last_hs=? WHERE client_id=? AND inbound_id=?",
           (rx, tx, now(), r["client_id"], ib["id"]))
         x("UPDATE clients SET last_seen=? WHERE id=?", (now(), r["client_id"]))
-        if drx or dtx:
-            x("UPDATE clients SET up_bytes=up_bytes+?, down_bytes=down_bytes+? WHERE id=?", (drx, dtx, r["client_id"]))
-            x("UPDATE admins SET used_bytes=used_bytes+? WHERE id=(SELECT owner_id FROM clients WHERE id=?)",
-              (drx + dtx, r["client_id"]))
+        _account_traffic(r["client_id"], drx, dtx)
+
 
 
 # ------------------------------ اعمال روی سیستم ------------------------------
@@ -3062,13 +3138,10 @@ def teardown(ib):
 def write_conf(ib):
     p = conf_path(ib)
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    old = os.umask(0o077)
-    try:
-        with open(p, "w") as f:
-            f.write(server_conf(ib))
-    finally:
-        os.umask(old)
-    os.chmod(p, 0o600)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(p)) as folder:
+        staged = os.path.join(folder, "interface.conf")
+        write_file(staged, server_conf(ib), 0o600, backup=False)
+        os.replace(staged, p)
     return p
 
 
@@ -3119,8 +3192,16 @@ def apply_inbound(iid, restart=False):
 
 
 def apply_many(ids, restart=False):
-    w = [apply_inbound(i, restart) for i in set(ids)]
-    return " | ".join(s for s in w if s)
+    warnings = []
+    for iid in sorted(set(ids)):
+        try:
+            warning = apply_inbound(iid, restart)
+        except Exception:
+            log.exception("sync failed for inbound %s", iid)
+            warning = f"تغییر ثبت شد. اینباند {iid} به همگام‌سازی نیاز دارد"
+        if warning:
+            warnings.append(warning)
+    return " | ".join(warnings)
 
 
 def sync_inbound_clients(iid):
@@ -3219,28 +3300,71 @@ def parse_client_basic(d):
     name = oneline(d.get("name"))[:64]
     if not name:
         raise Err("نام کلاینت لازم است")
-    try:
-        gb = float(d.get("limit_gb") or 0)
-    except Exception:
-        raise Err("حجم نامعتبر است")
+    limit = _gb_bytes(d.get("limit_gb"))
     rp = str(d.get("reset_period") or "")
     if rp not in ("", "daily", "weekly", "monthly"):
         raise Err("بازه ریست ترافیک نامعتبر است")
-    return dict(name=name, note=str(d.get("note") or "")[:500], limit_bytes=int(max(gb, 0) * 1024 ** 3),
-                expiry=num(d.get("expiry"), 0, 0, None, "تاریخ انقضا"), reset_period=rp,
+    return dict(name=name, note=str(d.get("note") or "")[:500], limit_bytes=limit,
+                expiry=num(d.get("expiry"), 0, 0, 253402300799, "تاریخ انقضا"), reset_period=rp,
                 max_users=num(d.get("max_users"), 0, 0, 1000, "تعداد کاربر همزمان"))
 
 
-def save_links(cid, links):
+def _checked_links(data):
+    links = data.get("links", [])
+    if not isinstance(links, list) or any(not isinstance(link, dict) for link in links):
+        raise Err("اتصال‌ها باید فهرستی از تنظیمات اینباندها باشند")
+    return links
+
+
+def _issue_cert(ib):
+    kt = ovpn_of(ib)["keytype"]
+    cn = "c" + secrets.token_hex(6)
+    crt, key = ovpn_sign(pki_of(ib), cn, False, kt)
+    return (ib["pki"], kt, cn, crt, key)
+
+
+def _stage_certs(links, count, cid=None):
+    result = {}
+    for link in links:
+        iid = num(link.get("inbound_id"))
+        ib = q("SELECT * FROM inbounds WHERE id=?", (iid,), True)
+        if not ib:
+            raise Err("اینباند انتخاب‌شده وجود ندارد")
+        if not is_ovpn(ib) or iid in result:
+            continue
+        if cid and q("SELECT 1 FROM client_inbound WHERE client_id=? AND inbound_id=? AND ovpn_cn!=''",
+                     (cid, iid), True):
+            continue
+        result[iid] = [_issue_cert(ib) for _ in range(count)]
+    return result
+
+
+def _store_cert(cid, ib, issued):
+    if not issued or issued[:2] != (ib["pki"], ovpn_of(ib)["keytype"]):
+        raise Err("مشخصات OpenVPN تغییر کرده، فهرست را تازه کنید و دوباره تلاش کنید")
+    x("""UPDATE client_inbound SET ovpn_cn=?,ovpn_crt=?,ovpn_key=?
+         WHERE client_id=? AND inbound_id=?""", (*issued[2:], cid, ib["id"]))
+
+
+def save_links(cid, links, staged, sync=True):
     touched = set()
     ids = set()
     for L in links or []:
         ib = q("SELECT * FROM inbounds WHERE id=?", (num(L.get("inbound_id")),), True)
         if not ib:
             raise Err("اینباند انتخاب‌شده وجود ندارد")
-        ids.add(ib["id"])
-        add_or_update_link(cid, ib, L)
-        touched.add(ib["id"])
+        iid = ib["id"]
+        if iid in ids:
+            raise Err("اینباند تکراری انتخاب شده است")
+        ids.add(iid)
+        add_or_update_link(cid, ib, L, sync=False)
+        if is_ovpn(ib):
+            existing = q("SELECT ovpn_cn FROM client_inbound WHERE client_id=? AND inbound_id=?", (cid, iid), True)
+            if not existing["ovpn_cn"]:
+                _store_cert(cid, ib, staged[iid].pop() if staged.get(iid) else None)
+        elif sync:
+            sync_inbound_clients(iid)
+        touched.add(iid)
     for r in q("SELECT inbound_id FROM client_inbound WHERE client_id=?", (cid,)):
         if r["inbound_id"] not in ids:
             x("DELETE FROM client_inbound WHERE client_id=? AND inbound_id=?", (cid, r["inbound_id"]))
@@ -3252,9 +3376,11 @@ def save_links(cid, links):
 def collect_stats():
     changed = set()
     ibs = q("SELECT * FROM inbounds WHERE enabled=1")
-    collect_l2tp_stats()
-    collect_ovpn_stats()
-    collect_vless_stats()
+    for collect in (collect_l2tp_stats, collect_ovpn_stats, collect_vless_stats):
+        try:
+            collect()
+        except Exception:
+            log.exception("traffic source %s failed", getattr(collect, "__name__", "unknown"))
     for ib in ibs:
         if is_l2tp(ib) or is_ovpn(ib) or is_vless(ib):
             continue
@@ -3265,7 +3391,12 @@ def collect_stats():
             f = ln.split("\t")
             if len(f) < 8:
                 continue
-            pub, ep, hs, rx, tx = f[0], f[2], int(f[4] or 0), int(f[5] or 0), int(f[6] or 0)
+            try:
+                pub, ep, hs, rx, tx = f[0], f[2], int(f[4] or 0), int(f[5] or 0), int(f[6] or 0)
+                if min(hs, rx, tx) < 0 or max(hs, rx, tx) >= 2**63:
+                    continue
+            except ValueError:
+                continue
             r = q("""SELECT ci.*, c.id AS cid FROM client_inbound ci JOIN clients c ON c.id=ci.client_id
                      WHERE ci.inbound_id=? AND c.public_key=?""", (ib["id"], pub), True)
             if not r:
@@ -3274,12 +3405,8 @@ def collect_stats():
             dtx = tx - r["last_tx"] if tx >= r["last_tx"] else tx
             x("UPDATE client_inbound SET last_rx=?, last_tx=?, last_hs=?, endpoint=? WHERE client_id=? AND inbound_id=?",
               (rx, tx, hs or r["last_hs"], "" if ep == "(none)" else ep, r["cid"], ib["id"]))
-            if drx or dtx:
-                x("UPDATE clients SET up_bytes=up_bytes+?, down_bytes=down_bytes+? WHERE id=?", (drx, dtx, r["cid"]))
-                x("UPDATE admins SET used_bytes=used_bytes+? WHERE id=(SELECT owner_id FROM clients WHERE id=?)",
-                  (drx + dtx, r["cid"]))
-                x("UPDATE api_keys SET used_bytes=used_bytes+? WHERE id=(SELECT key_id FROM clients WHERE id=?)",
-                  (drx + dtx, r["cid"]))
+            _account_traffic(r["cid"], drx, dtx)
+
             if hs:
                 x("UPDATE clients SET last_seen=MAX(last_seen,?) WHERE id=?", (hs, r["cid"]))
     for c in q("SELECT * FROM clients WHERE reset_period!=''"):
@@ -3606,7 +3733,6 @@ def stats_loop():
     while True:
         try:
             collect_stats()
-            check_cert()
         except Exception:
             log.exception("stats")
         time.sleep(STATS_INTERVAL)
@@ -3614,9 +3740,12 @@ def stats_loop():
 
 def reconcile():
     for ib in q("SELECT id FROM inbounds WHERE COALESCE(node_id,0)=0"):
-        w = apply_inbound(ib["id"])
-        if w:
-            log.warning(w)
+        try:
+            w = apply_inbound(ib["id"])
+            if w:
+                log.warning(w)
+        except Exception:
+            log.exception("startup failed for inbound %s", ib["id"])
 
 
 # ------------------------------ Flask ------------------------------
@@ -3683,6 +3812,16 @@ def _who():
 
 
 KEYFAILS = {}
+_FAIL_LOCK = threading.Lock()
+
+
+def _prune_attempts():
+    cutoff = now() - 300
+    with _FAIL_LOCK:
+        for counts in (FAILS, KEYFAILS):
+            for ip, (_, stamp) in list(counts.items()):
+                if stamp < cutoff:
+                    counts.pop(ip, None)
 
 
 def _key_who(key):
@@ -3703,7 +3842,8 @@ def _key_who(key):
         else:
             who = ("super", 0, r["id"])
     if not who:
-        KEYFAILS[ip] = (n + 1, t)
+        with _FAIL_LOCK:
+            KEYFAILS[ip] = (n + 1, t)
         return None
     if now() - (r["last_used"] or 0) > 60:
         x("UPDATE api_keys SET last_used=? WHERE id=?", (now(), r["id"]))
@@ -3757,11 +3897,16 @@ def on_exc(e):
             return jsonify(error={404: "پیدا نشد (یا مال حساب شما نیست)", 405: "متد نامعتبر"}.get(e.code, e.name)), e.code
         return e
     log.exception("unhandled")
-    return jsonify(error=f"خطای داخلی: {e}"), 500
+    return jsonify(error="خطای داخلی پنل، گزارش سرویس را بررسی کنید"), 500
 
 
 def body():
-    return request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if data is None and not request.get_data():
+        return {}
+    if not isinstance(data, dict):
+        raise Err("بدنهٔ درخواست باید یک شیء JSON معتبر باشد")
+    return data
 
 
 def ser_inbound(r, ups):
@@ -3775,17 +3920,43 @@ def ser_inbound(r, ups):
     return d
 
 
-def ser_client(c):
-    links = q("""SELECT ci.*, ib.name AS ib_name, ib.proto AS ib_proto FROM client_inbound ci JOIN inbounds ib ON ib.id=ci.inbound_id
-                 WHERE ci.client_id=? ORDER BY ib.id""", (c["id"],))
+def serialize_clients(rows):
+    """Fetch links in batches. Reuse the same inbound snapshot within this response."""
+    if not rows:
+        return []
+    inbounds = {ib["id"]: ib for ib in q("SELECT * FROM inbounds")}
+    links = collections.defaultdict(list)
+    ids = [row["id"] for row in rows]
+    for start in range(0, len(ids), 500):
+        part = ids[start:start+500]
+        for r in q("SELECT ci.*, ib.name AS ib_name, ib.proto AS ib_proto FROM client_inbound ci "
+                   "JOIN inbounds ib ON ib.id=ci.inbound_id WHERE ci.client_id IN (" +
+                   ",".join("?" * len(part)) + ") ORDER BY ci.client_id,ci.inbound_id", tuple(part)):
+            if r["inbound_id"] in inbounds:
+                links[r["client_id"]].append(r)
+    base = base_url()
+    g.list_remark = setting("sub_remark", SUB_REMARK_DEFAULT)
+    try:
+        return [ser_client(c, links[c["id"]], inbounds, base) for c in rows]
+    finally:
+        del g.list_remark
+
+
+def ser_client(c, links=None, inbounds=None, base=None):
+    if links is None:
+        links = q("""SELECT ci.*, ib.name AS ib_name, ib.proto AS ib_proto FROM client_inbound ci JOIN inbounds ib ON ib.id=ci.inbound_id
+                     WHERE ci.client_id=? ORDER BY ib.id""", (c["id"],))
     d = {k: c[k] for k in ("id", "name", "token", "enabled", "reason", "public_key", "limit_bytes", "up_bytes",
                            "down_bytes", "expiry", "note", "created", "last_seen", "reset_period", "owner_id", "ext_id", "max_users")}
     d["state"] = client_state(c)
-    d["sub_url"] = f"{base_url()}/sub/{c['token']}"
+    if inbounds is None:
+        inbounds = {r["inbound_id"]: q("SELECT * FROM inbounds WHERE id=?", (r["inbound_id"],), True) for r in links}
+    d["sub_url"] = f"{base or base_url()}/sub/{c['token']}"
     d["custom_sub_url"] = d["custom_sub_flat_url"] = ""
     for l_ in links:
-        if l_["ib_proto"] in ("vless", "ss", "trojan") and l_["vuuid"] and is_custom_sub(q("SELECT * FROM inbounds WHERE id=?", (l_["inbound_id"],), True)):
-            d["custom_sub_url"] = f"{base_url()}/sub/{c['token']}/custom"
+        ib = inbounds.get(l_["inbound_id"])
+        if ib and ib["enabled"] and not ib["exclude_sub"] and l_["vuuid"] and is_custom_sub(ib):
+            d["custom_sub_url"] = d["sub_url"] + "/custom"
             d["custom_sub_flat_url"] = d["custom_sub_url"] + "?format=flat"
             break
     d["online"] = any(l["last_hs"] and now() - l["last_hs"] < 180 for l in links)
@@ -3797,7 +3968,7 @@ def ser_client(c):
     for L_ in d["links"]:
         if L_["proto"] in ("vless", "ss", "trojan") and L_["vuuid"]:
             try:
-                L_["vlink"] = vless_link(c, L_, q("SELECT * FROM inbounds WHERE id=?", (L_["inbound_id"],), True))
+                L_["vlink"] = vless_link(c, L_, inbounds[L_["inbound_id"]])
             except Exception:
                 L_["vlink"] = ""
     return d
@@ -3956,15 +4127,38 @@ def restart_later(delay=1.2):
     threading.Thread(target=go, daemon=True).start()
 
 
+_WEB_SERVER = None
+
+
+def _tls_stamp(files):
+    return tuple((p, os.stat(p).st_mtime_ns, os.stat(p).st_ino) for p in files)
+
+
+def _tls_context(files):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(*files)
+    return ctx
+
+
 def check_cert():
-    t = tls_files()
-    if t and RUN["tls"] and RUN["cert_mtime"]:
-        try:
-            if os.path.getmtime(t[0]) != RUN["cert_mtime"]:
-                log.info("گواهی تمدید شد؛ ری‌استارت پنل")
-                restart_later(1)
-        except OSError:
-            pass
+    server = _WEB_SERVER
+    if server is None or server.ssl_context is None:
+        return
+    files = tls_files()
+    if not files:
+        return
+    try:
+        stamp = _tls_stamp(files)
+        if stamp == server.tls_stamp:
+            return
+        new = _tls_context(files)
+        if stamp != _tls_stamp(files):
+            return
+        server.ssl_context = new
+        server.tls_stamp = stamp
+        log.info("renewed panel certificate loaded")
+    except (OSError, ValueError):
+        log.warning("could not refresh TLS, keeping the current certificate")
 
 
 class PrefixMW:
@@ -4009,13 +4203,13 @@ def sec_headers(r):
     if request.endpoint == "sub" and r.status_code == 404 and request.path == "/sub/diagnostic-no-user":
         r.headers["X-Sepi-Probe"] = "ok"
         r.headers["Cache-Control"] = "no-store"
-    if request.endpoint == "sub":
+    if request.endpoint in ("sub", "sub_custom", "sub_conf", "sub_qr", "sub_link_qr"):
         if 200 <= r.status_code < 300:
             web_count("sub_ok")
         elif r.status_code >= 500:
             web_count("sub_errors")
     h = r.headers
-    if request.path.startswith("/api/") or r.mimetype == "text/html":
+    if request.path.startswith(("/api/", "/sub/")) or r.mimetype == "text/html":
         h["Cache-Control"] = "no-store"
     h.setdefault("X-Frame-Options", "DENY")
     h.setdefault("X-Content-Type-Options", "nosniff")
@@ -4034,6 +4228,9 @@ def sec_headers(r):
 def panel_save():
     d = body()
     port = num(d.get("port"), PANEL_PORT, 1, 65535, "پورت پنل")
+    if port != RUN["port"] and any("tcp" in ib_nets(r) for r in
+                                  q("SELECT * FROM inbounds WHERE port=? AND COALESCE(node_id,0)=0", (port,))):
+        raise Err("پورت برای یک اینباند TCP رزرو شده است")
     if port != RUN["port"] and not port_free(port):
         raise Err(f"پورت {port} روی سرور در حال استفاده است")
     domain = str(d.get("domain", "")).strip().lower()
@@ -4055,9 +4252,10 @@ def panel_save():
         me = ipaddress.ip_address(request.remote_addr or "0.0.0.0")
         if not any(me in ipaddress.ip_network(n, strict=False) for n in allow.split(", ")):
             raise Err(f"آی‌پی فعلی شما ({me}) در لیست نیست؛ برای جلوگیری از قفل شدن ذخیره نشد")
-    for k, v in (("panel_port", port), ("panel_domain", domain), ("panel_path", path), ("tls_cert", cert),
-                 ("tls_key", key), ("allowed_ips", allow)):
-        set_setting(k, v)
+    with transaction():
+        for k, v in (("panel_port", port), ("panel_domain", domain), ("panel_path", path), ("tls_cert", cert),
+                     ("tls_key", key), ("allowed_ips", allow)):
+            set_setting(k, v)
     return jsonify(ok=True, url=panel_url())
 
 
@@ -4246,7 +4444,8 @@ def login():
         session["av"] = a["ver"]
         x("UPDATE admins SET last_login=? WHERE id=?", (now(), a["id"]))
         return jsonify(ok=True, role="admin")
-    FAILS[ip] = (n + 1, t)
+    with _FAIL_LOCK:
+        FAILS[ip] = (n + 1, t)
     return jsonify(error="نام کاربری یا رمز اشتباه است"), 401
 
 
@@ -4717,6 +4916,10 @@ def bp_parse_new(d):
         m = re.fullmatch(r"(\d{1,5})(?:-(\d{1,5}))?(?:=([A-Za-z0-9.\-:\[\]]+))?", p)
         if not m or not all(1 <= int(v) <= 65535 for v in m.groups()[:2] if v):
             raise Err(f"پورت «{p}» نامعتبر است (نمونه: 443 یا 443,8443 یا 443=127.0.0.1:2096)")
+        if m[2] and int(m[2]) < int(m[1]):
+            raise Err("ابتدای بازهٔ پورت باید کوچک‌تر یا مساوی انتهای آن باشد")
+        if m[3] and not _fallback_port(m[3]):
+            raise Err("پورت مقصد تانل یا آدرس آن نامعتبر است")
         ports.append(p)
     if not ports:
         raise Err("حداقل یک پورت برای عبور از تانل وارد کنید")
@@ -4746,8 +4949,8 @@ def bp_node_list(n):
             if isinstance(dd, dict):
                 dd = dd.get("tunnels") or []
             r = (time.time(), [t for t in dd if isinstance(t, dict) and t.get("name")], "")
-        except Err as e:
-            r = (time.time(), None, str(e)[:160])
+        except Err as exc:
+            r = (time.time(), None, str(exc)[:160])
     BP_NODE_CACHE[n["id"]] = r
     return r[1], r[2]
 
@@ -5107,7 +5310,10 @@ def apply_vless_remote(ib, restart=False):
         if rc != 0:
             s.run(f"rm -f {qn}")
             return f"{name}: کانفیگ Xray روی نود معتبر نیست — {(e or o).strip()[-300:]}"
-        s.run(f"mv -f {qn} {qp}")
+        rc, _, _ = s.run(f"mv -f {qn} {qp}")
+        if rc:
+            s.run(f"rm -f {qn}")
+            return f"{name}: ذخیرهٔ کانفیگ روی نود ناموفق بود"
         if not has_unit:
             s.put(XRAY_UNIT, xray_unit_text(xb), 0o644)
             s.run("systemctl daemon-reload")
@@ -5620,13 +5826,10 @@ def _prepare_bulk_certs(ids, targets):
             continue
         iid = ib["id"]
         existing = {r[0] for r in q("SELECT client_id FROM client_inbound WHERE inbound_id=?", (iid,))}
-        pki, kt = pki_of(ib), ovpn_of(ib)["keytype"]
         for cid in ids:
             if cid not in existing:
                 owned(cid)
-                cn = "c" + secrets.token_hex(6)
-                crt, key = ovpn_sign(pki, cn, False, kt)
-                result[iid, cid] = (ib["pki"], kt, cn, crt, key)
+                result[iid, cid] = _issue_cert(ib)
     return result
 
 
@@ -5647,11 +5850,8 @@ def _bulk_links(rows, targets, attach, certs):
             continue
         if attach and is_ovpn(ib):
             for cid in changed:
-                issued = certs.get((iid, cid))
-                if not issued or issued[:2] != (ib["pki"], ovpn_of(ib)["keytype"]):
-                    raise Err("مشخصات OpenVPN تغییر کرده، فهرست را تازه کنید و دوباره تلاش کنید")
-                x("""INSERT INTO client_inbound(client_id,inbound_id,ip4,keepalive,ovpn_cn,ovpn_crt,ovpn_key)
-                     VALUES(?,?,'',-1,?,?,?)""", (cid, iid, *issued[2:]))
+                add_or_update_link(cid, ib, {}, sync=False)
+                _store_cert(cid, ib, certs.get((iid, cid)))
         elif attach:
             for cid in changed:
                 add_or_update_link(cid, ib, {}, sync=False)
@@ -5865,8 +6065,13 @@ def sample():
 
 
 def sys_loop():
+    next_tls_check = 0
     while True:
         try:
+            if time.monotonic() >= next_tls_check:
+                next_tls_check = time.monotonic() + 30
+                check_cert()
+                _prune_attempts()
             sample()
         except Exception:
             log.exception("sysstat")
@@ -5919,7 +6124,40 @@ def sys_api():
         hist=list(HIST))
 
 
+_PROBE_LOCK = threading.Lock()
+_PROBE_STATE = (0.0, frozenset(), "", "", "")
+
+
+def _refresh_ifaces():
+    global _PROBE_STATE
+    try:
+        ups = _read_up_ifaces()
+        versions = []
+        for tool in ("wg", "awg"):
+            rc, out, _ = run([tool, "--version"], timeout=3)
+            versions.append(out.strip() if rc == 0 else "")
+        iface = detect_iface()
+        _PROBE_STATE = (time.monotonic(), frozenset(ups), *versions, iface)
+    except Exception:
+        log.exception("interface status refresh failed")
+    finally:
+        _PROBE_LOCK.release()
+
+
 def up_ifaces():
+    stamp = _PROBE_STATE[0]
+    if (not stamp or time.monotonic() - stamp > 5) and _PROBE_LOCK.acquire(False):
+        try:
+            worker = threading.Thread(target=_refresh_ifaces, daemon=True)
+            worker.start()
+        except BaseException:
+            _PROBE_LOCK.release()
+            raise
+        worker.join(timeout=0.35)
+    return _PROBE_STATE[1]
+
+
+def _read_up_ifaces():
     ups = set()
     for t in ("wg", "awg"):
         rc, o, _ = run([t, "show", "interfaces"], timeout=10)
@@ -5939,18 +6177,17 @@ def up_ifaces():
 
 def state_super():
     ups = up_ifaces()
-    rc2, ver, _ = run(["wg", "--version"], timeout=5)
-    rc3, aver, _ = run(["awg", "--version"], timeout=5)
+    _, _, ver, aver, iface = _PROBE_STATE
     return jsonify(
         inbounds=[ser_inbound(r, ups) for r in q("SELECT * FROM inbounds ORDER BY id")],
-        clients=[ser_client(c) for c in q("SELECT * FROM clients ORDER BY id DESC")],
+        clients=serialize_clients(q("SELECT * FROM clients ORDER BY id DESC")),
         settings=dict(public_url=setting("public_url"), sub_title=setting("sub_title", "WireGuard"), sub_telegram=setting("sub_telegram", ""),
                       sub_remark=setting("sub_remark", SUB_REMARK_DEFAULT),
                       update_interval=int(setting("update_interval", "12") or 12)),
         role="super", admins=[ser_admin(a) for a in q("SELECT * FROM admins ORDER BY id DESC")],
         nodes=[ser_node(n) for n in q("SELECT * FROM nodes ORDER BY id")],
         defaults=inbound_defaults(), panel=panel_info(), tor=tor_brief(),
-        server=dict(wg=(ver.strip() if rc2 == 0 else ""), awg=(aver.strip() if rc3 == 0 else ""), nat_iface=detect_iface(), qr=bool(qrcode),
+        server=dict(wg=ver, awg=aver, nat_iface=iface, qr=bool(qrcode),
                     now=now(), base=base_url()))
 
 
@@ -5973,7 +6210,7 @@ def state_admin():
                 endpoint=r["endpoint"])
            for r in q("SELECT * FROM inbounds WHERE enabled=1 ORDER BY id")]
     return jsonify(role="admin", inbounds=ibs, me=ser_admin(a), settings={}, admins=[],
-                   clients=[ser_client(c) for c in q("SELECT * FROM clients WHERE owner_id=? ORDER BY id DESC", (g.aid,))],
+                   clients=serialize_clients(q("SELECT * FROM clients WHERE owner_id=? ORDER BY id DESC", (g.aid,))),
                    panel=dict(user=a["username"]), server=dict(qr=bool(qrcode), now=now(), base=base_url()))
 
 
@@ -6123,14 +6360,11 @@ def parse_admin(d, cur=None):
     pw = str(d.get("password") or "")
     if (not cur or pw) and len(pw) < 8:
         raise Err("رمز عبور باید حداقل ۸ کاراکتر باشد")
-    try:
-        gb = float(d.get("limit_gb") or 0)
-    except Exception:
-        raise Err("حجم نامعتبر است")
-    if gb < 0:
-        raise Err("حجم نمی‌تواند منفی باشد")
+    limit = _gb_bytes(d.get("limit_gb"))
+    if cur and "limit_gb" not in d:
+        limit = cur["limit_bytes"]
     return dict(username=user, password=pw, name=oneline(d.get("name"))[:64], note=str(d.get("note") or "")[:500],
-                limit_bytes=int(gb * 1024 ** 3), expiry=num(d.get("expiry"), 0, 0, None, "تاریخ انقضا"))
+                limit_bytes=limit, expiry=num(d.get("expiry"), 0, 0, 253402300799, "تاریخ انقضا"))
 
 
 @app.post("/api/admins")
@@ -6148,11 +6382,14 @@ def admin_create():
 @auth
 def admin_update(aid):
     cur = q("SELECT * FROM admins WHERE id=?", (aid,), True) or abort(404)
-    o = parse_admin(body(), cur)
-    x("UPDATE admins SET username=?, name=?, note=?, limit_bytes=?, expiry=? WHERE id=?",
-      (o["username"], o["name"], o["note"], o["limit_bytes"], o["expiry"], aid))
-    if o["password"]:
-        x("UPDATE admins SET pass_hash=?, ver=? WHERE id=?", (hash_pw(o["password"]), secrets.token_hex(8), aid))
+    data = body()
+    o = parse_admin({**{k: cur[k] for k in ("username", "name", "note", "expiry")}, **data}, cur)
+    changed = hash_pw(o["password"]) if o["password"] else None
+    with transaction():
+        x("UPDATE admins SET username=?, name=?, note=?, limit_bytes=?, expiry=? WHERE id=?",
+          (o["username"], o["name"], o["note"], o["limit_bytes"], o["expiry"], aid))
+        if changed:
+            x("UPDATE admins SET pass_hash=?, ver=? WHERE id=?", (changed, secrets.token_hex(8), aid))
     return jsonify(ok=True, warn=apply_many(admin_inbounds(aid)))
 
 
@@ -6190,27 +6427,25 @@ def admin_reset_traffic(aid):
 @app.post("/api/admins/<int:aid>/renew")
 @auth
 def admin_renew(aid):
-    a = q("SELECT * FROM admins WHERE id=?", (aid,), True) or abort(404)
-    d = body()
-    try:
-        gb = float(d.get("add_gb") or 0)
-    except Exception:
-        raise Err("حجم نامعتبر است")
-    days = num(d.get("add_days"), 0, 0, 36500, "تعداد روز")
-    if gb < 0:
-        raise Err("حجم نمی‌تواند منفی باشد")
-    lim, used, exp = a["limit_bytes"], a["used_bytes"], a["expiry"]
-    if d.get("reset_usage"):
-        used = 0
-    if gb:
-        lim = (lim or 0) + int(gb * 1024 ** 3)
-    if d.get("reset_time"):
-        if not days:
-            raise Err("برای ریست زمان، تعداد روز را وارد کنید (از همین الان شمرده می‌شود)")
-        exp = now() + days * 86400
-    elif days:
-        exp = (max(exp, now()) if exp else now()) + days * 86400
-    x("UPDATE admins SET limit_bytes=?, used_bytes=?, expiry=? WHERE id=?", (lim, used, exp, aid))
+    with transaction():
+        a = q("SELECT * FROM admins WHERE id=?", (aid,), True) or abort(404)
+        d = body()
+        extra = _gb_bytes(d.get("add_gb"))
+        days = num(d.get("add_days"), 0, 0, 36500, "تعداد روز")
+        lim, used, exp = a["limit_bytes"], a["used_bytes"], a["expiry"]
+        if d.get("reset_usage"):
+            used = 0
+        if extra:
+            lim = (lim or 0) + extra
+            if lim >= 2**63:
+                raise Err("حجم از محدودهٔ مجاز بیشتر است")
+        if d.get("reset_time"):
+            if not days:
+                raise Err("برای ریست زمان، تعداد روز را وارد کنید (از همین الان شمرده می‌شود)")
+            exp = now() + days * 86400
+        elif days:
+            exp = (max(exp, now()) if exp else now()) + days * 86400
+        x("UPDATE admins SET limit_bytes=?, used_bytes=?, expiry=? WHERE id=?", (lim, used, exp, aid))
     return jsonify(ok=True, warn=apply_many(admin_inbounds(aid)))
 
 
@@ -6227,14 +6462,35 @@ def inbound_create():
 @auth
 def inbound_update(iid):
     cur = q("SELECT * FROM inbounds WHERE id=?", (iid,), True) or abort(404)
-    o = parse_inbound(body(), cur)
-    if cur["enabled"]:
-        teardown(cur)   # با کانفیگ قدیمی پایین بیاید تا قوانین iptables قدیمی پاک شوند
-    x(f"UPDATE inbounds SET {','.join(c + '=?' for c in IB_COLS)} WHERE id=?", [o[c] for c in IB_COLS] + [iid])
-    if is_ovpn(cur) and body().get("regen_keys"):      # CA جدید → همه‌ی گواهی‌های کلاینت‌ها دوباره ساخته شود
-        x("UPDATE client_inbound SET ovpn_cn='', ovpn_crt='', ovpn_key='' WHERE inbound_id=?", (iid,))
-    sync_inbound_clients(iid)
-    w = apply_inbound(iid, restart=True)
+    d = body()
+    o = parse_inbound(d, cur)
+    candidate = {**dict(cur), **o}
+    if cur["enabled"] and is_vless(cur) and not ib_node(cur) and xray_bin():
+        with tempfile.TemporaryDirectory() as stage:
+            path = os.path.join(stage, "preflight.json")
+            rc, _, _ = _check_local_xray(xray_build(candidate), path)
+            if rc:
+                raise Err("کانفیگ جدید توسط Xray تأیید نشد. اینباند قبلی تغییری نکرد")
+    issued = {}
+    rotate = is_ovpn(cur) and candidate["pki"] != cur["pki"]
+    if is_ovpn(cur):
+        for r in q("SELECT client_id,ovpn_cn,ovpn_crt,ovpn_key FROM client_inbound WHERE inbound_id=?", (iid,)):
+            if rotate or not (r["ovpn_cn"] and r["ovpn_crt"] and r["ovpn_key"]):
+                issued[r["client_id"]] = _issue_cert(candidate)
+    with APPLY_LOCK:
+        with transaction():
+            if q("SELECT * FROM inbounds WHERE id=?", (iid,), True) != cur:
+                raise Err("اطلاعات اینباند تغییر کرده است. دوباره تلاش کنید")
+            if is_ovpn(cur):
+                for r in q("SELECT client_id,ovpn_cn,ovpn_crt,ovpn_key FROM client_inbound WHERE inbound_id=?", (iid,)):
+                    if rotate or not (r["ovpn_cn"] and r["ovpn_crt"] and r["ovpn_key"]):
+                        _store_cert(r["client_id"], candidate, issued.get(r["client_id"]))
+            x(f"UPDATE inbounds SET {','.join(c + '=?' for c in IB_COLS)} WHERE id=?", [o[c] for c in IB_COLS] + [iid])
+            if not is_ovpn(cur):
+                sync_inbound_clients(iid)
+        if cur["enabled"]:
+            teardown(cur)
+        w = apply_inbound(iid, restart=True)
     tor_gc_safe()
     return jsonify(ok=True, warn=w)
 
@@ -6288,30 +6544,34 @@ def create_clients(d):
         old = q("SELECT id FROM clients WHERE ext_id=? AND owner_id=?", (ext, owner), True)
         if old:
             return [old["id"]], "", True
-    links = d.get("links")
+    links = _checked_links(d)
     if g.role == "admin":
         require_active_admin()
         links = admin_links(0, links)
     cids, touched = [], set()
-    for i in range(count):
+    staged = _stage_certs(links, count)
+    pairs = []
+    for _ in range(count):
         priv = gen_private()
-        name = b["name"] if count == 1 else f"{b['name']}-{i + 1}"
-        try:
-            cid = x("""INSERT INTO clients(name,token,enabled,private_key,public_key,limit_bytes,expiry,note,created,reset_period,last_reset,owner_id,ext_id,key_id,max_users)
-                       VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (name, secrets.token_urlsafe(16), priv, pub_from_private(priv), b["limit_bytes"], b["expiry"], b["note"],
-                     now(), b["reset_period"], now(), owner, ext, kid, b["max_users"]))
-        except sqlite3.IntegrityError:        # دو درخواست هم‌زمان با یک external_id
-            old = q("SELECT id FROM clients WHERE ext_id=? AND owner_id=?", (ext, owner), True) if ext else None
-            if old:
-                return [old["id"]], "", True
-            raise
-        try:
-            touched |= save_links(cid, links)
-        except Err:
-            x("DELETE FROM clients WHERE id=?", (cid,))
-            raise
-        cids.append(cid)
+        pairs.append((priv, pub_from_private(priv)))
+    with transaction():
+        for i, (priv, pub) in enumerate(pairs):
+            name = b["name"] if count == 1 else f"{b['name']}-{i + 1}"
+            try:
+                cid = x("""INSERT INTO clients(name,token,enabled,private_key,public_key,limit_bytes,expiry,note,created,reset_period,last_reset,owner_id,ext_id,key_id,max_users)
+                           VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (name, secrets.token_urlsafe(16), priv, pub, b["limit_bytes"], b["expiry"], b["note"],
+                         now(), b["reset_period"], now(), owner, ext, kid, b["max_users"]))
+            except sqlite3.IntegrityError:        # دو درخواست هم‌زمان با یک external_id
+                old = q("SELECT id FROM clients WHERE ext_id=? AND owner_id=?", (ext, owner), True) if ext else None
+                if old:
+                    return [old["id"]], "", True
+                raise
+            touched |= save_links(cid, links, staged, sync=False)
+            cids.append(cid)
+        for iid in touched:
+            if not is_ovpn(q("SELECT proto FROM inbounds WHERE id=?", (iid,), True)):
+                sync_inbound_clients(iid)
     return cids, apply_many(touched), False
 
 
@@ -6328,20 +6588,27 @@ def client_create():
 @app.put("/api/clients/<int:cid>")
 @auth_any
 def client_update(cid):
-    cur = owned(cid)
+    owned(cid)
     d = body()
-    b = parse_client_basic(d)
-    links = d.get("links")
+    links = _checked_links(d)
     if g.role == "admin":
         require_active_admin()
-        links = admin_links(cid, links)
-    x("""UPDATE clients SET name=?, note=?, limit_bytes=?, expiry=?, reset_period=?, max_users=?,
-         last_reset=CASE WHEN reset_period!=? THEN ? ELSE last_reset END WHERE id=?""",
-      (b["name"], b["note"], b["limit_bytes"], b["expiry"], b["reset_period"], b["max_users"], b["reset_period"], now(), cid))
-    touched = save_links(cid, links)
-    c = q("SELECT * FROM clients WHERE id=?", (cid,), True)
-    if not c["enabled"] and c["reason"] in ("expired", "limit") and usage_state(c) == "active":
-        x("UPDATE clients SET enabled=1, reason='' WHERE id=?", (cid,))
+        if "links" in d:
+            links = admin_links(cid, links)
+    staged = _stage_certs(links, 1, cid)
+    with transaction():
+        cur = owned(cid)
+        fields = {k: cur[k] for k in ("name", "note", "expiry", "reset_period", "max_users")}
+        b = parse_client_basic({**fields, **d})
+        if "limit_gb" not in d:
+            b["limit_bytes"] = cur["limit_bytes"]
+        x("""UPDATE clients SET name=?, note=?, limit_bytes=?, expiry=?, reset_period=?, max_users=?,
+             last_reset=CASE WHEN reset_period!=? THEN ? ELSE last_reset END WHERE id=?""",
+          (b["name"], b["note"], b["limit_bytes"], b["expiry"], b["reset_period"], b["max_users"], b["reset_period"], now(), cid))
+        touched = save_links(cid, links, staged) if "links" in d else client_inbounds(cid)
+        c = q("SELECT * FROM clients WHERE id=?", (cid,), True)
+        if not c["enabled"] and c["reason"] in ("expired", "limit") and usage_state(c) == "active":
+            x("UPDATE clients SET enabled=1, reason='' WHERE id=?", (cid,))
     return jsonify(ok=True, warn=apply_many(touched))
 
 
@@ -6398,22 +6665,24 @@ def client_reset_token(cid):
 def client_regen(cid):
     owned(cid)
     priv = gen_private()
-    x("UPDATE clients SET private_key=?, public_key=? WHERE id=?", (priv, pub_from_private(priv), cid))
-    x("UPDATE client_inbound SET last_rx=0, last_tx=0 WHERE client_id=?", (cid,))
-    for r in q("SELECT inbound_id FROM client_inbound WHERE client_id=?", (cid,)):
-        ib = q("SELECT use_psk FROM inbounds WHERE id=?", (r["inbound_id"],), True)
-        if ib["use_psk"]:
-            x("UPDATE client_inbound SET psk=? WHERE client_id=? AND inbound_id=?", (gen_psk(), cid, r["inbound_id"]))
-    x("""UPDATE client_inbound SET l2tp_pass=? WHERE client_id=? AND l2tp_user!=''""", (rand_secret(12), cid))
-    x("UPDATE client_inbound SET vuuid='' WHERE client_id=? AND vuuid!=''", (cid,))
-    for r in q("SELECT inbound_id FROM client_inbound WHERE client_id=? AND ovpn_cn=''", (cid,)):
-        if is_vless(q("SELECT proto FROM inbounds WHERE id=?", (r["inbound_id"],), True)):
-            sync_inbound_clients(r["inbound_id"])
-    ov_ids = [r["inbound_id"] for r in q("SELECT inbound_id FROM client_inbound WHERE client_id=? AND ovpn_cn!=''", (cid,))]
-    if ov_ids:      # گواهی جدید با CN جدید؛ گواهی قبلی دیگر در ccd نیست و رد می‌شود
-        x("UPDATE client_inbound SET ovpn_cn='', ovpn_crt='', ovpn_key='' WHERE client_id=? AND ovpn_cn!=''", (cid,))
-        for i_ in ov_ids:
-            sync_inbound_clients(i_)
+    pub = pub_from_private(priv)
+    links = [dict(inbound_id=iid) for iid in client_inbounds(cid)]
+    staged = _stage_certs(links, 1)
+    with transaction():
+        owned(cid)
+        x("UPDATE clients SET private_key=?, public_key=? WHERE id=?", (priv, pub, cid))
+        for iid in client_inbounds(cid):
+            ib = q("SELECT * FROM inbounds WHERE id=?", (iid,), True)
+            if is_ovpn(ib):
+                _store_cert(cid, ib, staged[iid].pop() if staged.get(iid) else None)
+            elif is_l2tp(ib):
+                x("UPDATE client_inbound SET l2tp_pass=? WHERE client_id=? AND inbound_id=?", (rand_secret(12), cid, iid))
+            elif is_vless(ib):
+                x("UPDATE client_inbound SET vuuid='' WHERE client_id=? AND inbound_id=?", (cid, iid))
+                sync_inbound_clients(iid)
+            elif ib["use_psk"]:
+                x("UPDATE client_inbound SET psk=? WHERE client_id=? AND inbound_id=?", (gen_psk(), cid, iid))
+        x("UPDATE client_inbound SET last_rx=0, last_tx=0 WHERE client_id=?", (cid,))
     return jsonify(ok=True, warn=apply_many(client_inbounds(cid)))
 
 
@@ -6463,7 +6732,7 @@ def v1_clients():
     offset = num(request.args.get("offset"), 0, 0, None, "offset")
     total = q("SELECT COUNT(*) n FROM clients" + w, tuple(args), True)["n"]
     rows = q("SELECT * FROM clients" + w + " ORDER BY id DESC LIMIT ? OFFSET ?", tuple(args) + (limit, offset))
-    return jsonify(total=total, clients=[ser_client(c) for c in rows])
+    return jsonify(total=total, clients=serialize_clients(rows))
 
 
 @app.get("/api/v1/clients/<int:cid>")
@@ -6492,39 +6761,42 @@ def v1_client_create():
 @auth_any
 def v1_client_renew(cid):
     """تمدید/تغییر: add_gb و add_days نسبی‌اند (منفی = کم کردن)؛ limit_gb و days مقدار مطلق؛ reset_traffic مصرف را صفر می‌کند"""
-    c = owned(cid)
-    d = body()
-    if g.role == "admin":
-        require_active_admin()
-    lim, exp = c["limit_bytes"], c["expiry"]
-    did = False
-    if d.get("limit_gb") not in (None, ""):
-        lim, did = _gb_bytes(d.get("limit_gb")), True
-    if d.get("days") not in (None, ""):
-        n = num(d.get("days"), 0, 0, 36500, "تعداد روز")
-        exp, did = (now() + n * 86400 if n else 0), True
-    if d.get("add_gb") not in (None, "", 0, "0"):
-        try:
-            lim = (lim or 0) + int(float(d.get("add_gb")) * 1024 ** 3)
-        except Exception:
-            raise Err("حجم نامعتبر است")
-        if lim <= 0:
-            raise Err("با این کم کردن حجم صفر یا منفی می‌شود؛ برای نامحدود limit_gb را 0 بدهید")
-        did = True
-    if d.get("add_days") not in (None, "", 0, "0"):
-        n = num(d.get("add_days"), 0, -36500, 36500, "تعداد روز")
-        exp, did = (max(exp, now()) if exp else now()) + n * 86400, True
-    mu = c["max_users"] or 0
-    if d.get("max_users") not in (None, ""):
-        mu, did = num(d.get("max_users"), 0, 0, 1000, "تعداد کاربر همزمان"), True
-    reset = bool(d.get("reset_traffic"))
-    if not (did or reset):
-        raise Err("حداقل یکی از add_gb ، add_days ، limit_gb ، days ، max_users ، reset_traffic را بدهید")
-    up, down = (0, 0) if reset else (c["up_bytes"], c["down_bytes"])
-    x("UPDATE clients SET limit_bytes=?, expiry=?, up_bytes=?, down_bytes=?, max_users=? WHERE id=?", (lim, exp, up, down, mu, cid))
-    c2 = q("SELECT * FROM clients WHERE id=?", (cid,), True)
-    if not c2["enabled"] and c2["reason"] in ("expired", "limit") and usage_state(c2) == "active":
-        x("UPDATE clients SET enabled=1, reason='' WHERE id=?", (cid,))
+    with transaction():
+        c = owned(cid)
+        d = body()
+        if g.role == "admin":
+            require_active_admin()
+        lim, exp = c["limit_bytes"], c["expiry"]
+        did = False
+        if d.get("limit_gb") not in (None, ""):
+            lim, did = _gb_bytes(d.get("limit_gb")), True
+        if d.get("days") not in (None, ""):
+            n = num(d.get("days"), 0, 0, 36500, "تعداد روز")
+            exp, did = (now() + n * 86400 if n else 0), True
+        if d.get("add_gb") not in (None, "", 0, "0"):
+            try:
+                lim = (lim or 0) + int(float(d.get("add_gb")) * 1024 ** 3)
+            except Exception:
+                raise Err("حجم نامعتبر است")
+            if lim >= 2**63:
+                raise Err("حجم از محدودهٔ مجاز بیشتر است")
+            if lim <= 0:
+                raise Err("با این کم کردن حجم صفر یا منفی می‌شود؛ برای نامحدود limit_gb را 0 بدهید")
+            did = True
+        if d.get("add_days") not in (None, "", 0, "0"):
+            n = num(d.get("add_days"), 0, -36500, 36500, "تعداد روز")
+            exp, did = (max(exp, now()) if exp else now()) + n * 86400, True
+        mu = c["max_users"] or 0
+        if d.get("max_users") not in (None, ""):
+            mu, did = num(d.get("max_users"), 0, 0, 1000, "تعداد کاربر همزمان"), True
+        reset = bool(d.get("reset_traffic"))
+        if not (did or reset):
+            raise Err("حداقل یکی از add_gb ، add_days ، limit_gb ، days ، max_users ، reset_traffic را بدهید")
+        up, down = (0, 0) if reset else (c["up_bytes"], c["down_bytes"])
+        x("UPDATE clients SET limit_bytes=?, expiry=?, up_bytes=?, down_bytes=?, max_users=? WHERE id=?", (lim, exp, up, down, mu, cid))
+        c2 = q("SELECT * FROM clients WHERE id=?", (cid,), True)
+        if not c2["enabled"] and c2["reason"] in ("expired", "limit") and usage_state(c2) == "active":
+            x("UPDATE clients SET enabled=1, reason='' WHERE id=?", (cid,))
     return jsonify(ok=True, warn=apply_many(client_inbounds(cid)), client=_v1_client(cid))
 
 
@@ -6580,12 +6852,15 @@ def _own_key(kid):
 
 def _gb_bytes(v, label="حجم"):
     try:
-        gb = float(v or 0)
-    except Exception:
-        raise Err(f"{label} نامعتبر است")
-    if gb < 0:
-        raise Err(f"{label} نمی‌تواند منفی باشد")
-    return int(gb * 1024 ** 3)
+        gb = Decimal(str(0 if v in (None, "") else v))
+        if not gb.is_finite() or not 0 <= gb < 2**33:
+            raise ValueError
+        size = int(gb * 1024**3)
+        if size >= 2**63 or (gb and not size):
+            raise ValueError
+        return size
+    except (InvalidOperation, ValueError, OverflowError):
+        raise Err(f"{label} نامعتبر یا خارج از محدوده است")
 
 
 @app.get("/api/apikeys")
@@ -6635,6 +6910,8 @@ def apikey_update(kid):
             lim = (lim or 0) + int(float(d.get("add_gb")) * 1024 ** 3)
         except Exception:
             raise Err("مقدار تغییر حجم نامعتبر است")
+        if lim >= 2**63:
+            raise Err("حجم از محدودهٔ مجاز بیشتر است")
         if lim <= 0:
             raise Err("با این کم کردن حجم صفر یا منفی می‌شود؛ برای نامحدود limit_gb را 0 بدهید")
     if d.get("days") not in (None, ""):
@@ -6939,15 +7216,16 @@ def settings_save():
     u = str(d.get("public_url", "")).strip()
     if u and not re.fullmatch(r"https?://[^\s/]+(/\S*)?", u):
         raise Err("آدرس پنل باید با http:// یا https:// شروع شود")
-    set_setting("public_url", u)
-    set_setting("sub_title", oneline(d.get("sub_title")) or "WireGuard")
-    tgv = re.sub(r"^(https?://)?(t\.me/|telegram\.me/)?@?", "", str(d.get("sub_telegram", "")).strip()).strip("/")
-    if tgv and not re.fullmatch(r"[A-Za-z0-9_]{3,64}", tgv):
-        raise Err("آیدی تلگرام فقط شامل حرف انگلیسی، عدد و _ باشد (مثلاً sepiamDigee)")
-    set_setting("sub_telegram", tgv)
-    set_setting("update_interval", num(d.get("update_interval"), 12, 1, 720, "بازه آپدیت"))
-    if "sub_remark" in d:
-        set_setting("sub_remark", oneline(d.get("sub_remark"))[:120])      # خالی = نام ساده (کلاینت-اینباند)
+    with transaction():
+        set_setting("public_url", u)
+        set_setting("sub_title", oneline(d.get("sub_title")) or "WireGuard")
+        tgv = re.sub(r"^(https?://)?(t\.me/|telegram\.me/)?@?", "", str(d.get("sub_telegram", "")).strip()).strip("/")
+        if tgv and not re.fullmatch(r"[A-Za-z0-9_]{3,64}", tgv):
+            raise Err("آیدی تلگرام فقط شامل حرف انگلیسی، عدد و _ باشد (مثلاً sepiamDigee)")
+        set_setting("sub_telegram", tgv)
+        set_setting("update_interval", num(d.get("update_interval"), 12, 1, 720, "بازه آپدیت"))
+        if "sub_remark" in d:
+            set_setting("sub_remark", oneline(d.get("sub_remark"))[:120])      # خالی = نام ساده (کلاینت-اینباند)
     return jsonify(ok=True)
 
 
@@ -6966,7 +7244,10 @@ def sub_data(token):
 def qr_svg(text):
     if not qrcode:
         abort(404)
-    img = qrcode.make(text, image_factory=qrcode.image.svg.SvgPathImage, box_size=8, border=2)
+    try:
+        img = qrcode.make(text, image_factory=qrcode.image.svg.SvgPathImage, box_size=8, border=2)
+    except qrcode.exceptions.DataOverflowError:
+        raise Err("حجم کانفیگ برای QR زیاد است، از لینک اشتراک استفاده کنید")
     buf = io.BytesIO(); img.save(buf)
     return Response(buf.getvalue(), mimetype="image/svg+xml", headers={"Cache-Control": "no-store"})
 
@@ -8037,9 +8318,15 @@ const ago=t=>{if(!t)return 'هرگز';const s=Math.max(0,S.server.now-t+((Date.n
 const BASE=location.pathname.replace(/\/+$/,'');
 let S=null,TAB='home',CF='all';
 function toast(m,e){const d=document.createElement('div');d.textContent=m;if(e)d.className='e';$('#toast').appendChild(d);setTimeout(()=>d.remove(),e?7000:2500)}
-async function api(p,m='GET',b){const r=await fetch(BASE+'/api'+p,{method:m,headers:{'Content-Type':'application/json','X-Requested-With':'sepipanel'},body:b?JSON.stringify(b):undefined});
+async function api(p,m='GET',b){
+ const ctrl=p==='/state'?new AbortController():null,timer=ctrl&&setTimeout(()=>ctrl.abort(),25000);
+ try{
+ const r=await fetch(BASE+'/api'+p,{signal:ctrl?ctrl.signal:undefined,method:m,headers:{'Content-Type':'application/json','X-Requested-With':'sepipanel'},body:b?JSON.stringify(b):undefined});
  if(r.status==401){showLogin();throw new Error('نیاز به ورود')}
- const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||r.statusText);return d}
+ const d=await r.json().catch(()=>null);if(!r.ok)throw new Error(d?.error||r.statusText);
+ if(d===null)throw new Error('پاسخ پنل قابل خواندن نیست');return d
+ }catch(e){if(e.name==='AbortError')throw new Error('مهلت دریافت وضعیت تمام شد');throw e}
+ finally{if(timer)clearTimeout(timer)}}
 async function act(fn,msg){try{const r=await fn();if(r&&r.warn)toast(r.warn,1);else if(msg)toast(msg);await load();return true}catch(e){toast(e.message,1);return false}}
 function copy(t){if(navigator.clipboard&&isSecureContext)navigator.clipboard.writeText(t);else{const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}toast('کپی شد')}
 const IC={
@@ -8095,7 +8382,11 @@ async function load(auto=false){
    S=data;S.local=Date.now()/1000;
    if(!isA()&&TAB==='home')checkSub();
    render()
- }catch(e){if(e.message!=='نیاز به ورود')toast(e.message,1)}finally{fetching=false}}
+ }catch(e){
+  if(seq!==sessionSeq||e.message==='نیاز به ورود')return;
+  toast(e.message,1);
+  if(!S&&!$('.login'))$('#app').innerHTML=`<div class="signin"><div class="login"><h1>دریافت وضعیت پنل ممکن نشد</h1><button class="p" onclick="load()">تلاش دوباره</button></div></div>`
+ }finally{if(seq===sessionSeq||!S)fetching=false}}
 async function checkSub(){
  const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),6000);
  try{const r=await fetch('/sub/diagnostic-no-user',{cache:'no-store',signal:ctrl.signal,redirect:'error'});subOK=r.status===404&&r.headers.get('X-Sepi-Probe')==='ok'}
@@ -8653,7 +8944,7 @@ function formModal(title,fields,vals,edit,onSave){
    const ap=()=>{if(!edit&&ps.value!==lastP){lastP=ps.value;const d=DM[ps.value]||{};for(const k of ['name','port','mtu','x_security','x_flow']){const e=g(k);if(e&&d[k]!=null&&(k!=='name'||/^(wg\\d*|l2tp|ovpn|vless|ss|trojan)$/.test(e.value)))e.value=d[k]}}
      m.querySelectorAll('[data-p],[data-w]').forEach(e=>e.style.display=((!e.dataset.p||e.dataset.p.split(' ').includes(ps.value))&&okW(e.dataset.w))?'':'none')};
    const ap2=()=>{ap();fixTab()};ps.onchange=ap2;m.addEventListener('change',ap2);ap2()}
- m.querySelector('#ms').onclick=async()=>{if(await onSave(collect(fields,edit)))m.remove()}}
+ m.querySelector('#ms').onclick=async e=>{const btn=e.currentTarget;btn.disabled=true;try{if(await onSave(collect(fields,edit)))m.remove()}finally{btn.disabled=false}}}
 function cloneInb(id){
  const i=S.inbounds.find(x=>x.id===id);
  if(!i||i.proto==='l2tp')return;
@@ -8816,20 +9107,29 @@ function linkBlock(ib,L){const v=L||{};const f=(k,l,ph)=>`<div class="fg"><label
  return `<div class="lk" data-ib="${ib.id}"><label class="chk"><input type="checkbox" class="lkc" ${L?'checked':''}> <b>${esc(ib.name)}</b> <span class="mut">${esc(ib.remark)}${(ib.proto==='vless'||ib.proto==='ss'||ib.proto==='trojan')?'':' · '+esc(ib.address4)}</span>${ib.proto==='l2tp'?' <span class="tag">L2TP</span>':''}${ib.proto==='ovpn'?' <span class="tag">OpenVPN</span>':''}${ib.proto==='vless'?' <span class="tag">VLESS</span>':''}${ib.proto==='ss'?' <span class="tag">Shadowsocks</span>':''}${ib.proto==='trojan'?' <span class="tag">Trojan</span>':''}${ib.node_id?` <span class="tag">${esc(nodName(ib.node_id))}</span>`:''}</label>
  <details ${isA()||ib.proto!=='wg'?'hidden':''}><summary>تنظیمات ویژه این کلاینت در این اینباند</summary><div class="g2">${f('ip4','IPv4 ثابت','خودکار')}${f('allowed_ips','AllowedIPs کلاینت','پیش‌فرض اینباند')}
  ${f('keepalive','Keepalive','پیش‌فرض اینباند (۰=خاموش)')}${f('dns','DNS','پیش‌فرض اینباند')}${f('mtu','MTU','پیش‌فرض اینباند')}${f('extra_allowed','AllowedIPs اضافه سمت سرور','مثلا 192.168.50.0/24')}</div></details></div>`}
+function localDate(ms){
+ const d=new Date(ms);
+ return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')
+}
+function expiryValue(value,old){
+ if(!value)return 0;
+ return old&&localDate(old*1000)===value?old:Math.floor(new Date(value+'T23:59:59').getTime()/1000)
+}
 function cliModal(title,c){const vals=c?{...c,limit_gb:c.limit_bytes?+(c.limit_bytes/1024**3).toFixed(3):0}:{limit_gb:0,max_users:0,count:1};
  const fields=CLI.filter(f=>!f.create||!c);
  const m=modal(`<h2>${title}</h2>${fields.map(f=>fieldHTML(f,vals,!!c)).join('')}
- <div class="fg"><label>تاریخ انقضا</label><input type="date" id="f_exp" value="${c&&c.expiry?new Date(c.expiry*1000).toISOString().slice(0,10):''}">
+ <div class="fg"><label>تاریخ انقضا</label><input type="date" id="f_exp" value="${c&&c.expiry?localDate(c.expiry*1000):''}">
  <div style="margin-top:4px"><button class="s" type="button" data-d="30">+۳۰ روز</button> <button class="s" type="button" data-d="90">+۹۰ روز</button> <button class="s" type="button" data-d="0">نامحدود</button></div></div>
  <h4>اینباندها</h4>${S.inbounds.length?S.inbounds.map(ib=>{const L=c&&c.links.find(l=>l.inbound_id==ib.id);return linkBlock(ib,L?{...L,keepalive:L.keepalive<0?'':L.keepalive,mtu:L.mtu||''}:(!c&&ib.enabled?{}:null))}).join(''):'<div class="mut">اول یک اینباند بسازید.</div>'}
  <div class="mfoot"><button class="s" id="mc">انصراف</button><button class="p" id="ms">${ic('save')}ذخیره</button></div>`);
- m.querySelectorAll('[data-d]').forEach(b=>b.onclick=()=>{const d=+b.dataset.d;const e=m.querySelector('#f_exp');if(!d){e.value='';return}const base=c&&c.expiry*1000>Date.now()?c.expiry*1000:Date.now();e.value=new Date(base+d*864e5).toISOString().slice(0,10)});
+ m.querySelectorAll('[data-d]').forEach(b=>b.onclick=()=>{const d=+b.dataset.d;const e=m.querySelector('#f_exp');if(!d){e.value='';return}const base=c&&c.expiry*1000>Date.now()?c.expiry*1000:Date.now();e.value=localDate(base+d*864e5)});
  m.querySelector('#mc').onclick=()=>m.remove();
  {const ni=m.querySelector('#f_name');if(ni){const w=document.createElement('div');w.style.cssText='display:flex;gap:8px;align-items:center';ni.parentNode.insertBefore(w,ni);w.appendChild(ni);ni.style.flex='1';ni.style.minWidth='0';
   const rb=document.createElement('button');rb.type='button';rb.className='s';rb.style.whiteSpace='nowrap';rb.textContent='🎲 رندوم';rb.onclick=()=>{ni.value=rndName()};w.appendChild(rb)}}
- m.querySelector('#ms').onclick=async()=>{const o=collect(fields,!!c);const ev=m.querySelector('#f_exp').value;o.expiry=ev?Math.floor(new Date(ev+'T23:59:59').getTime()/1000):0;
+ m.querySelector('#ms').onclick=async()=>{const o=collect(fields,!!c);const ev=m.querySelector('#f_exp').value;o.expiry=expiryValue(ev,c&&c.expiry);if(c&&Number(o.limit_gb)===vals.limit_gb)delete o.limit_gb;
   o.links=[...m.querySelectorAll('.lk')].filter(b=>b.querySelector('.lkc').checked).map(b=>{const g=k=>b.querySelector('.l_'+k).value.trim();return{inbound_id:+b.dataset.ib,ip4:g('ip4'),allowed_ips:g('allowed_ips'),keepalive:g('keepalive'),dns:g('dns'),mtu:g('mtu'),extra_allowed:g('extra_allowed')}});
-  if(await act(()=>api(c?'/clients/'+c.id:'/clients',c?'PUT':'POST',o),'ذخیره شد'))m.remove()}}
+  const btn=m.querySelector('#ms');btn.disabled=true;
+  try{if(await act(()=>api(c?'/clients/'+c.id:'/clients',c?'PUT':'POST',o),'ذخیره شد'))m.remove()}finally{btn.disabled=false}}}
 function newCli(){cliModal('کلاینت جدید',null)}
 function editCli(id){cliModal('ویرایش کلاینت',S.clients.find(x=>x.id==id))}
 function delCli(id,n){if(confirm(`کلاینت ${n} حذف شود؟`))act(()=>api('/clients/'+id,'DELETE'),'حذف شد')}
@@ -8944,13 +9244,14 @@ function admModal(id){const a=id?S.admins.find(x=>x.id==id):null;const v=a||{use
  <div class="fg"><label>نام نمایشی</label><input id="ad_n" value="${esc(v.name)}" style="direction:rtl;text-align:right"></div>
  <div class="fg"><label>یادداشت</label><input id="ad_t" value="${esc(v.note)}" style="direction:rtl;text-align:right"></div>
  <div class="fg"><label>سقف حجم کل (گیگابایت)</label><input id="ad_g" type="number" step="any" value="${gb}"><small>۰ = نامحدود. ترافیک مصرفی همهٔ کلاینت‌های این ادمین از این سقف کم می‌شود؛ با تمام‌شدن آن، کلاینت‌هایش قطع می‌شوند.</small></div>
- <div class="fg"><label>تاریخ انقضا</label><input type="date" id="ad_e" value="${v.expiry?new Date(v.expiry*1000).toISOString().slice(0,10):''}"><small>خالی = نامحدود. بعد از انقضا کلاینت‌های ادمین قطع می‌شوند.</small>
+ <div class="fg"><label>تاریخ انقضا</label><input type="date" id="ad_e" value="${v.expiry?localDate(v.expiry*1000):''}"><small>خالی = نامحدود. بعد از انقضا کلاینت‌های ادمین قطع می‌شوند.</small>
  <div style="margin-top:4px"><button class="s" type="button" data-d="30">+۳۰ روز</button> <button class="s" type="button" data-d="90">+۹۰ روز</button> <button class="s" type="button" data-d="0">نامحدود</button></div></div>
  <div class="mfoot"><button class="s" id="mc">انصراف</button><button class="p" id="ms">${ic('save')}ذخیره</button></div>`);
  m.querySelector('#ad_r').onclick=()=>{m.querySelector('#ad_p').value=[...crypto.getRandomValues(new Uint8Array(12))].map(b=>'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b%55]).join('')};
- m.querySelectorAll('[data-d]').forEach(b=>b.onclick=()=>{const d=+b.dataset.d,e=m.querySelector('#ad_e');if(!d){e.value='';return}const base=a&&a.expiry*1000>Date.now()?a.expiry*1000:Date.now();e.value=new Date(base+d*864e5).toISOString().slice(0,10)});
+ m.querySelectorAll('[data-d]').forEach(b=>b.onclick=()=>{const d=+b.dataset.d,e=m.querySelector('#ad_e');if(!d){e.value='';return}const base=a&&a.expiry*1000>Date.now()?a.expiry*1000:Date.now();e.value=localDate(base+d*864e5)});
  m.querySelector('#mc').onclick=()=>m.remove();
- m.querySelector('#ms').onclick=async()=>{const ev=m.querySelector('#ad_e').value;const o={username:m.querySelector('#ad_u').value.trim(),password:m.querySelector('#ad_p').value,name:m.querySelector('#ad_n').value,note:m.querySelector('#ad_t').value,limit_gb:m.querySelector('#ad_g').value,expiry:ev?Math.floor(new Date(ev+'T23:59:59').getTime()/1000):0};
+ m.querySelector('#ms').onclick=async()=>{const ev=m.querySelector('#ad_e').value;const o={username:m.querySelector('#ad_u').value.trim(),password:m.querySelector('#ad_p').value,name:m.querySelector('#ad_n').value,note:m.querySelector('#ad_t').value,limit_gb:m.querySelector('#ad_g').value,expiry:expiryValue(ev,a&&a.expiry)};
+  if(a&&Number(o.limit_gb)===gb)delete o.limit_gb;
   if(await act(()=>api(a?'/admins/'+a.id:'/admins',a?'PUT':'POST',o),'ذخیره شد'))m.remove()}}
 function renewAdm(id){const a=S.admins.find(x=>x.id==id);
  formModal('تمدید / افزودن — '+esc(a.username),[{s:`وضعیت فعلی: مصرف ${fmtB(a.used_bytes)} از ${a.limit_bytes?fmtB(a.limit_bytes):'نامحدود'} · انقضا ${fmtD(a.expiry)}`},
@@ -9107,10 +9408,8 @@ class PanelHandler(WSGIRequestHandler):
 class PanelServer(ThreadedWSGIServer):
     """Keep TLS negotiation out of the accept loop. Bound active connections."""
     def __init__(self, host, port, application, tls):
-        ctx = None
-        if tls:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(*tls)
+        self.tls_stamp = _tls_stamp(tls) if tls else None
+        ctx = _tls_context(tls) if tls else None
         self._slots = threading.BoundedSemaphore(WEB_LIMIT)
         super().__init__(host, port, application, handler=PanelHandler, ssl_context=None)
         self.ssl_context = ctx  # Werkzeug uses this for wsgi.url_scheme
@@ -9154,6 +9453,7 @@ class PanelServer(ThreadedWSGIServer):
 
 
 def main():
+    global _WEB_SERVER
     if "--cli" in sys.argv:
         sys.exit(cli(sys.argv[sys.argv.index("--cli") + 1:]))
     if "--reset" in sys.argv:
@@ -9179,7 +9479,11 @@ def main():
     threading.Thread(target=update_loop, daemon=True).start()
     log.info("SepiPanel %s on %s://%s:%s", PANEL_VERSION, "https" if tls else "http", PANEL_HOST, c["port"])
     with PanelServer(PANEL_HOST, c["port"], app, tls) as server:
-        server.serve_forever()
+        _WEB_SERVER = server
+        try:
+            server.serve_forever()
+        finally:
+            _WEB_SERVER = None
 
 
 if __name__ == "__main__":

@@ -156,7 +156,7 @@ export WG_IP="$IP"
 CLI="python3 $DIR/sepipanel.py --cli"
 FPORT="$($CLI get port)"
 if [ "$($CLI get default_pass)" = "1" ]; then SHOWPASS="$PASS"; else SHOWPASS="(توسط شما تغییر کرده)"; fi
-if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+if command -v ufw >/dev/null && grep -q "Status: active" < <(ufw status 2>/dev/null); then
   ufw allow "${FPORT}/tcp" >/dev/null || true
 fi
 
