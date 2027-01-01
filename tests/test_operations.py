@@ -749,3 +749,201 @@ systemctl(){ echo "$1" >> calls; if [ "$1" = is-active ] && [ "$FAIL" = 1 ]; the
             self.assertFalse(p.mt_teardown(ib))
             self.assertFalse(path.exists())
 
+
+    def make_group(self, ids, name="اروپا"):
+        r=self.api("groups",dict(name=name,inbound_ids=ids))
+        self.assertEqual(r.status_code,201,r.data)
+        return r.get_json()["id"]
+
+    def group_wg(self):
+        return self.p.x("INSERT INTO inbounds(name,port,address4,public_key) VALUES('west',34210,'10.45.0.1/24','demo')")
+
+    def test_group_propagation_isolated_and_stable(self):
+        p=self.p
+        wide=self.group_wg()
+        mt=self.mt_inbound()["id"]
+        gid=self.make_group([wide,mt])
+        other=self.make_group([wide],"آسیا")
+        r=self.api("v1/clients",dict(group_id=gid,count=3,name="gp",days=20,limit_gb=8))
+        self.assertEqual(r.status_code,201,r.data)
+        members=r.get_json()["clients"]
+        outside=self.api("v1/clients",dict(group_id=other,name="outside")).get_json()["clients"][0]
+        self.assertEqual(members[0]["group_name"],"اروپا")
+        self.assertEqual(len(self.web.get(f"/ops/api/v1/clients?group_id={gid}").get_json()["clients"]),3)
+        p.x("UPDATE clients SET down_bytes=22")
+        p.x("UPDATE clients SET enabled=0 WHERE id=?",(members[1]["id"],))
+        before=p.q("SELECT * FROM clients")
+        same=p.q("SELECT * FROM client_inbound WHERE inbound_id=? ORDER BY client_id",(wide,))
+        ss=self.api("inbounds",dict(name="myss",proto="ss",port=41230)).get_json()["id"]
+        with patch.object(p,"apply_inbound",return_value="") as apply:
+            r=self.api(f"groups/{gid}",dict(name="new",inbound_ids=[wide,ss]),"PUT")
+            self.assertEqual(r.status_code,200,r.data)
+            self.assertEqual([i.args[0] for i in apply.call_args_list],sorted([mt,ss]))
+        self.assertEqual(p.q("SELECT * FROM clients"),before)
+        self.assertEqual(p.q("SELECT * FROM client_inbound WHERE inbound_id=? ORDER BY client_id",(wide,)),same)
+        for c in members:
+            self.assertEqual(p.client_inbounds(c["id"]),{wide,ss})
+        self.assertEqual(p.client_inbounds(outside["id"]),{wide})
+        self.assertEqual(self.web.get('/sub/'+members[1]["token"]).status_code,403)
+        items=self.web.get('/sub/'+members[0]["token"]+"?format=json").get_json()
+        self.assertEqual({i["inbound"] for i in items},{"west","myss"})
+        self.assertEqual(self.web.get("/ops/api/state").get_json()["groups"][0]["client_count"],3)
+
+    def test_group_full_network_rollback_and_stale_edit(self):
+        p=self.p
+        wide=self.group_wg()
+        gid=self.make_group([wide])
+        self.assertEqual(self.api("v1/clients",dict(group_id=gid,count=3,name="gp")).status_code,201)
+        earlier=p.q("SELECT * FROM client_inbound")
+        d=dict(name="changed",inbound_ids=[self.ib],revision=1)
+        with patch.object(p,"apply_inbound") as apply:
+            self.assertEqual(self.api(f"groups/{gid}",d,"PUT").status_code,400)
+            apply.assert_not_called()
+        self.assertEqual(p.q("SELECT * FROM client_inbound"),earlier)
+        self.assertEqual(p._group_ids(gid),{wide})
+        self.assertEqual(p.group_list()[0]["name"],"اروپا")
+        d["inbound_ids"]=[wide]
+        self.assertEqual(self.api(f"groups/{gid}",d,"PUT").status_code,200)
+        self.assertEqual(self.api(f"groups/{gid}",d,"PUT").status_code,409)
+        self.assertFalse(p.q("PRAGMA foreign_key_check"))
+
+    def test_group_legacy_bulk_and_detach(self):
+        p=self.p
+        old=self.client()
+        cid=old["id"]
+        wide=self.group_wg()
+        gid=self.make_group([wide,self.ib])
+        stored=p.q("SELECT * FROM client_inbound",(),True)
+        self.assertIsNone(old["group_id"])
+        self.assertEqual(self.api("clients/bulk",dict(ids=[cid],action="group",group_id=gid)).status_code,200)
+        self.assertEqual(p.client_inbounds(cid),{self.ib,wide})
+        self.assertEqual(p.q("SELECT * FROM client_inbound WHERE inbound_id=?",(self.ib,),True),stored)
+        self.assertEqual(self.api(f"clients/{cid}",dict(note="ok"),"PUT").status_code,200)
+        self.assertEqual(self.api(f"clients/{cid}",dict(links=[]),"PUT").status_code,400)
+        self.assertEqual(self.api("clients/bulk",dict(ids=[cid],action="detach",inbound_ids=[wide])).status_code,400)
+        self.assertEqual(self.api(f"groups/{gid}",{},"DELETE").status_code,400)
+        self.assertEqual(self.api(f"inbounds/{wide}",{},"DELETE").status_code,400)
+        self.assertEqual(self.api("clients/bulk",dict(ids=[cid],action="ungroup")).status_code,200)
+        self.assertEqual(self.api(f"groups/{gid}",{},"DELETE").status_code,200)
+        self.assertEqual(p.client_inbounds(cid),{self.ib,wide})
+        self.assertFalse(p.q("SELECT * FROM group_inbounds"))
+
+    def test_group_api_permissions_and_move(self):
+        p=self.p
+        wide=self.group_wg()
+        gid=self.make_group([wide])
+        second=self.make_group([self.ib],"دوم")
+        key=self.api("apikeys",dict(name="bot")).get_json()["key"]
+        web=p.app.test_client()
+        h={"Authorization":"Bearer "+key}
+        self.assertEqual(web.get("/ops/api/groups",headers=h).status_code,403)
+        self.assertEqual(web.post("/ops/api/groups",json={},headers=h).status_code,403)
+        listing=web.get("/ops/api/v1/groups",headers=h).get_json()["groups"]
+        self.assertNotIn("client_count",listing[0])
+        self.assertEqual(listing[0]["subscription_ids"],[wide])
+        base="/ops/api/v1/clients"
+        payload=dict(group_id=gid,external_id="order",name="first")
+        c=web.post(base,json=payload,headers=h).get_json()["clients"][0]
+        self.assertTrue(web.post(base,json=payload,headers=h).get_json()["existing"])
+        path=base+"/"+str(c["id"])+"/group"
+        moved=web.put(path,json=dict(group_id=second),headers=h).get_json()["client"]
+        self.assertEqual(moved["sub_url"],c["sub_url"])
+        self.assertEqual(moved["group_id"],second)
+        self.assertEqual(p.client_inbounds(c["id"]),{self.ib})
+        aid=p.x("INSERT INTO admins(username,pass_hash,ver) VALUES('seller','unused','v')")
+        with self.web.session_transaction() as s:
+            s.update(role="admin",aid=aid,av="v")
+        self.assertEqual(self.api("groups",{}).status_code,403)
+        self.assertEqual(self.api(f"v1/clients/{c['id']}/group",dict(group_id=gid),"PUT").status_code,404)
+        seller=self.api("v1/clients",dict(name="seller-user",group_id=gid)).get_json()["clients"][0]
+        self.assertEqual(seller["owner_id"],aid)
+        self.assertEqual(self.web.get("/ops/api/state").get_json()["groups"],listing)
+        self.assertIsNone(web.put(path,json={"group_id":None},headers=h).get_json()["client"]["group_id"])
+        self.assertEqual(p.client_inbounds(c["id"]),{self.ib})
+
+    def test_group_bad_requests_and_public_proxy(self):
+        p=self.p
+        shared=self.mt_inbound(access="shared")
+        for bad in ([],[True],[999999],[self.ib,self.ib],[shared["id"]],["2"],None):
+            self.assertEqual(self.api("groups",dict(name="bad",inbound_ids=bad)).status_code,400)
+        gid=self.make_group([self.ib])
+        for bad in ({"inbounds":[self.ib]}, {"links":[]},{"group_id":None},{"group_id":True},{"group_id":1234}):
+            d={"group_id":gid,"name":"bad",**bad}
+            self.assertEqual(self.api("v1/clients",d).status_code,400)
+        p.x("UPDATE inbounds SET enabled=0 WHERE id=?",(self.ib,))
+        self.assertEqual(self.api("v1/clients",dict(name="no",group_id=gid)).status_code,400)
+        self.assertEqual(p.group_list()[0]["subscription_ids"],[])
+        self.assertFalse(p.q("SELECT * FROM clients"))
+        docs=self.web.get("/ops/api/docs").get_json()["html"]
+        self.assertIn("/api/v1/groups",docs)
+        self.assertIn("/api/v1/clients/{id}/group",docs)
+        self.assertIn("GROUP_ID",docs)
+
+    def test_group_concurrent_members_during_certificate_staging(self):
+        p=self.p
+        wide=self.group_wg()
+        gid=self.make_group([wide])
+        ov=p.x("INSERT INTO inbounds(name,port,address4,proto) VALUES('vpn',25252,'10.0.0.1/24','ovpn')")
+        self.api("v1/clients",dict(group_id=gid,name="original"))
+        def extra(ib):
+            self.assertFalse(p._db.in_transaction)
+            p.x("INSERT INTO clients(name,token,group_id) VALUES('concurrent','second',?)",(gid,))
+            return (ib["pki"],p.ovpn_of(ib)["keytype"],"cn","crt","key")
+        with patch.object(p,"_issue_cert",side_effect=extra):
+            self.assertEqual(self.api(f"groups/{gid}",dict(name="gp",inbound_ids=[wide,ov]),"PUT").status_code,400)
+        self.assertEqual(p._group_ids(gid),{wide})
+        self.assertFalse(p.q("SELECT 1 FROM client_inbound WHERE inbound_id=?",(ov,)))
+
+    def test_group_node_guard_and_partial_service_failure(self):
+        p=self.p
+        nid=p.x("INSERT INTO nodes(name,address) VALUES('remote','node.example')")
+        iid=p.x("INSERT INTO inbounds(name,port,proto,address4,node_id) VALUES('vl',46333,'vless','',?)",(nid,))
+        gid=self.make_group([self.ib])
+        c=self.api("v1/clients",dict(name="item",group_id=gid)).get_json()["clients"][0]
+        with patch.object(p,"apply_inbound",return_value="offline"):
+            r=self.api(f"groups/{gid}",dict(name="gp",inbound_ids=[iid]),"PUT")
+            self.assertEqual(r.status_code,202)
+            self.assertTrue(r.get_json()["partial"])
+        self.assertEqual(p.client_inbounds(c["id"]),{iid})
+        with patch.object(p,"vless_teardown_remote") as stop:
+            self.assertEqual(self.api(f"nodes/{nid}?force=1",{},"DELETE").status_code,400)
+            stop.assert_not_called()
+
+
+    def test_group_large_batch_dual_stack(self):
+        p=self.p
+        first=self.mt_inbound()["id"]
+        gid=self.make_group([first])
+        wide=self.group_wg()
+        p.x("UPDATE inbounds SET address6='fd00::1/112' WHERE id=?",(wide,))
+        rows=[("user"+str(i),"token"+str(i),gid) for i in range(150)]
+        with p.transaction():
+            p._db.executemany("INSERT INTO clients(name,token,group_id) VALUES(?,?,?)",rows)
+            p.x("INSERT INTO client_inbound(client_id,inbound_id,ip4) SELECT id,?,' ' FROM clients",(first,))
+            p.sync_inbound_clients(first)
+        old=p.q("SELECT vuuid FROM client_inbound WHERE inbound_id=? ORDER BY client_id",(first,))
+        result=self.api(f"groups/{gid}",dict(name="all",inbound_ids=[first,wide]),"PUT")
+        self.assertEqual(result.status_code,200,result.data)
+        self.assertEqual(result.get_json()["count"],150)
+        links=p.q("SELECT * FROM client_inbound WHERE inbound_id=?",(wide,))
+        for key in ("ip4","ip6","psk"):
+            self.assertEqual(len({r[key] for r in links if r[key]}),150)
+        self.assertNotIn("fd00::1",{r["ip6"] for r in links})
+        self.assertEqual(old,p.q("SELECT vuuid FROM client_inbound WHERE inbound_id=? ORDER BY client_id",(first,)))
+
+    def test_group_custom_and_excluded_inbounds(self):
+        p=self.p
+        cid=self.api("inbounds",dict(name="special",proto="ss",port=41231,xcfg=dict(custom_sub=1))).get_json()["id"]
+        wide=self.group_wg()
+        p.x("UPDATE inbounds SET exclude_sub=1 WHERE id=?",(wide,))
+        gid=self.make_group([self.ib])
+        c=self.api("v1/clients",dict(group_id=gid,name="mix")).get_json()["clients"][0]
+        u="/sub/"+c["token"]
+        self.assertEqual(self.api(f"groups/{gid}",dict(name="mix",inbound_ids=[wide,cid]),"PUT").status_code,200)
+        self.assertEqual(p.group_list()[0]["subscription_ids"],[cid])
+        self.assertEqual(len(self.web.get(u+"/custom").get_json()),1)
+        self.assertEqual(len(self.web.get(u+"?format=json").get_json()),1)
+        self.assertEqual(self.api(f"groups/{gid}",dict(name="mix",inbound_ids=[self.ib]),"PUT").status_code,200)
+        self.assertEqual(self.web.get(u+"/custom").get_json(),[])
+        self.assertFalse(self.web.get(f"/ops/api/v1/clients/{c['id']}").get_json()["client"]["custom_sub_url"])
+

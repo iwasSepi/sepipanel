@@ -42,7 +42,7 @@ AWG_DIR        = "/etc/amnezia/amneziawg"   # اینباندهای AmneziaWG
 DB_PATH        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sepipanel.db")
 STATS_INTERVAL = 15                      # ثانیه
 PUBLIC_URL     = ""                      # مثلا https://panel.example.com ؛ خالی = خودکار
-PANEL_VERSION  = "1.6.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
+PANEL_VERSION  = "1.7.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
 DEFAULT_REPO   = "iwasSepi/sepipanel"
 # ==========================================================================
 
@@ -117,6 +117,14 @@ CREATE TABLE IF NOT EXISTS inbounds(
   auto_rules INTEGER DEFAULT 1, nat_iface TEXT DEFAULT '', use_psk INTEGER DEFAULT 1,
   client_allowed_ips TEXT DEFAULT '0.0.0.0/0, ::/0', client_keepalive INTEGER DEFAULT 25,
   client_mtu INTEGER DEFAULT 0, created INTEGER);
+CREATE TABLE IF NOT EXISTS client_groups(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE COLLATE NOCASE NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS group_inbounds(
+  group_id INTEGER NOT NULL REFERENCES client_groups(id) ON DELETE CASCADE,
+  inbound_id INTEGER NOT NULL REFERENCES inbounds(id) ON DELETE RESTRICT,
+  PRIMARY KEY(group_id,inbound_id));
+CREATE INDEX IF NOT EXISTS ix_group_inbounds ON group_inbounds(inbound_id);
 CREATE TABLE IF NOT EXISTS clients(
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, token TEXT UNIQUE NOT NULL,
   enabled INTEGER DEFAULT 1, reason TEXT DEFAULT '', private_key TEXT, public_key TEXT,
@@ -155,6 +163,8 @@ ensure_cols("inbounds", {"obf": "TEXT DEFAULT ''", "exclude_sub": "INTEGER DEFAU
 ensure_cols("client_inbound", {"l2tp_user": "TEXT DEFAULT ''", "l2tp_pass": "TEXT DEFAULT ''",
                                "ovpn_cn": "TEXT DEFAULT ''", "ovpn_crt": "TEXT DEFAULT ''", "ovpn_key": "TEXT DEFAULT ''",
                                "vuuid": "TEXT DEFAULT ''"})
+ensure_cols("clients", {"group_id":"INTEGER REFERENCES client_groups(id) ON DELETE RESTRICT"})
+_db.execute("CREATE INDEX IF NOT EXISTS ix_group_clients ON clients(group_id)")
 ensure_cols("clients", {"reset_period": "TEXT DEFAULT ''", "last_reset": "INTEGER DEFAULT 0", "owner_id": "INTEGER DEFAULT 0", "ext_id": "TEXT DEFAULT ''"})
 _db.execute("""CREATE TABLE IF NOT EXISTS api_keys(
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, key_hash TEXT UNIQUE, prefix TEXT, admin_id INTEGER DEFAULT 0,
@@ -362,14 +372,18 @@ def svc(ib):
     return f"{tools(ib)[1]}@{ib['name']}"
 
 
-def alloc(net, used, skip):
+def _free_addresses(net, used, skip):
     for i, h in enumerate(net.hosts()):
         if i > 70000:
             break
         s = str(h)
         if s != skip and s not in used:
-            return s
+            yield s
     raise Err("ساب‌نت پر شده است")
+
+
+def alloc(net, used, skip):
+    return next(_free_addresses(net,used,skip))
 
 
 # ------------------------------ AmneziaWG ------------------------------
@@ -3690,7 +3704,7 @@ def sync_inbound_clients(iid):
                 x("UPDATE client_inbound SET vuuid=? WHERE client_id=? AND inbound_id=?",
                   (secrets.token_hex(16),r["client_id"],iid))
         return ""
-    srv4 = str(ipaddress.ip_interface(ib["address4"]).ip)
+    srv4 = "" if is_vless(ib) else str(ipaddress.ip_interface(ib["address4"]).ip)
     if is_l2tp(ib):
         for r in rows:
             if not r["l2tp_user"] or not r["l2tp_pass"]:
@@ -3716,13 +3730,14 @@ def sync_inbound_clients(iid):
                 x("UPDATE client_inbound SET ovpn_cn=?, ovpn_crt=?, ovpn_key=?, ip4='', ip6='', psk='' WHERE client_id=? AND inbound_id=?",
                   (cn, crt, key, r["client_id"], iid))
         return srv4
-    used6 = {r["ip6"] for r in rows if r["ip6"]}
+    if ib["address6"]:
+        a6 = ipaddress.ip_interface(ib["address6"])
+        free6 = _free_addresses(a6.network,{r["ip6"] for r in rows if r["ip6"]},str(a6.ip))
     for r in rows:
         ip6, psk = r["ip6"], r["psk"]
         if ib["address6"]:
             if not ip6:
-                a6 = ipaddress.ip_interface(ib["address6"])
-                ip6 = alloc(a6.network, used6, str(a6.ip)); used6.add(ip6)
+                ip6 = next(free6)
         else:
             ip6 = ""
         if ib["use_psk"] and not psk:
@@ -4441,17 +4456,22 @@ def serialize_clients(rows):
     base = base_url()
     g.list_remark = setting("sub_remark", SUB_REMARK_DEFAULT)
     try:
-        return [ser_client(c, links[c["id"]], inbounds, base) for c in rows]
+        names=dict(q("SELECT id,name FROM client_groups"))
+        return [ser_client(c, links[c["id"]], inbounds, base, names) for c in rows]
     finally:
         del g.list_remark
 
 
-def ser_client(c, links=None, inbounds=None, base=None):
+def ser_client(c, links=None, inbounds=None, base=None, group_names=None):
     if links is None:
         links = q("""SELECT ci.*, ib.name AS ib_name, ib.proto AS ib_proto FROM client_inbound ci JOIN inbounds ib ON ib.id=ci.inbound_id
                      WHERE ci.client_id=? ORDER BY ib.id""", (c["id"],))
     d = {k: c[k] for k in ("id", "name", "token", "enabled", "reason", "public_key", "limit_bytes", "up_bytes",
                            "down_bytes", "expiry", "note", "created", "last_seen", "reset_period", "owner_id", "ext_id", "max_users")}
+    d["group_id"]=c["group_id"]
+    if group_names is None and c["group_id"] is not None:
+        group_names=dict(q("SELECT id,name FROM client_groups WHERE id=?",(c["group_id"],)))
+    d["group_name"]=(group_names or {}).get(c["group_id"])
     d["state"] = client_state(c)
     if inbounds is None:
         inbounds = {r["inbound_id"]: q("SELECT * FROM inbounds WHERE id=?", (r["inbound_id"],), True) for r in links}
@@ -6232,14 +6252,27 @@ def node_check(nid):
     return jsonify(ok=True, node=ser_node(q("SELECT * FROM nodes WHERE id=?", (nid,), True)))
 
 
+_IB_WRITER = threading.RLock()
+
+
+def _write_inbound(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _IB_WRITER:
+            return fn(*args, **kwargs)
+    return wrapped
+
+
 @app.delete("/api/nodes/<int:nid>")
 @auth
+@_write_inbound
 def node_delete(nid):
     n = q("SELECT * FROM nodes WHERE id=?", (nid,), True) or abort(404)
     tuns = [r["name"] for r in q("SELECT * FROM tunnels") if nid in tun_ends(r)]
     if tuns:
         raise Err(f"این نود در تانل {', '.join(tuns)} استفاده شده؛ اول آن را از بخش «تانل» حذف کنید")
     ibs = q("SELECT * FROM inbounds WHERE node_id=?", (nid,))
+    _protect_inbounds(ib["id"] for ib in ibs)
     if ibs and request.args.get("force") != "1":
         raise Err(f"این نود {len(ibs)} اینباند دارد؛ با حذف نود، اینباندها و اتصال کلاینت‌ها به آن‌ها هم حذف می‌شود")
     for ib in ibs:
@@ -6362,6 +6395,230 @@ def dashboard():
                    health=health_snapshot())
 
 
+# A group defines the desired links. client_inbound remains the source of
+# protocol credentials, addresses and accounting for the running services.
+def group_list(management=False):
+    with LOCK:
+        groups = {r["id"]:dict(id=r["id"],name=r["name"],revision=r["revision"],
+                               inbound_ids=[],active_ids=[],subscription_ids=[])
+                  for r in q("SELECT * FROM client_groups ORDER BY id")}
+        for r in q("""SELECT gi.group_id,i.id,i.enabled,i.exclude_sub FROM group_inbounds gi
+                      JOIN inbounds i ON i.id=gi.inbound_id ORDER BY gi.group_id,i.id"""):
+            item = groups[r["group_id"]]
+            if management or r["enabled"]:
+                item["inbound_ids"].append(r["id"])
+            if r["enabled"]:
+                item["active_ids"].append(r["id"])
+                if not r["exclude_sub"]:
+                    item["subscription_ids"].append(r["id"])
+        if management:
+            counts = dict(q("SELECT group_id,COUNT(*) FROM clients WHERE group_id IS NOT NULL GROUP BY group_id"))
+            for key, item in groups.items():
+                item["client_count"] = counts.get(key,0)
+    return list(groups.values())
+
+
+def _group_ids(gid):
+    return {r[0] for r in q("SELECT inbound_id FROM group_inbounds WHERE group_id=?",(gid,))}
+
+
+def _group_members(gid):
+    return [r[0] for r in q("SELECT id FROM clients WHERE group_id=? ORDER BY id",(gid,))]
+
+
+def _group_id(value):
+    if type(value) is not int or not 0 < value < 2**63:
+        raise Err("شناسهٔ گروه باید یک عدد صحیح مثبت باشد")
+    return value
+
+
+def _check_group_target(gid):
+    _group_id(gid)
+    with LOCK:
+        if not q("SELECT id FROM client_groups WHERE id=?",(gid,),True):
+            raise Err("گروه انتخاب‌شده وجود ندارد")
+        ids = _group_ids(gid)
+        if not q("""SELECT 1 FROM group_inbounds g JOIN inbounds i ON i.id=g.inbound_id
+                    WHERE g.group_id=? AND i.enabled=1 AND i.exclude_sub=0""",(gid,),True):
+            raise Err("گروه باید حداقل یک اینباند فعال و قابل نمایش در ساب داشته باشد")
+        return ids
+
+
+def _group_input(data, previous):
+    name = data.get("name")
+    if not isinstance(name,str) or not 1<=len(name.strip())<=64 or re.search(r"[\x00-\x1f\x7f]",name):
+        raise Err("نام گروه باید بین ۱ تا ۶۴ کاراکتر باشد")
+    values = data.get("inbound_ids")
+    if not isinstance(values,list) or not values:
+        raise Err("حداقل یک اینباند برای گروه انتخاب کنید")
+    if any(type(iid) is not int or not 0<iid<2**63 for iid in values):
+        raise Err("شناسهٔ اینباند معتبر نیست")
+    ids = set(values)
+    if len(values)!=len(ids):
+        raise Err("اینباند تکراری در گروه مجاز نیست")
+    found = {r["id"]:r for r in q("SELECT * FROM inbounds") if r["id"] in ids}
+    if ids!=set(found) or any(mt_shared(ib) for ib in found.values()):
+        raise Err("اینباند نامعتبر است یا پروکسی عمومی است")
+    if any(not found[iid]["enabled"] for iid in ids-previous):
+        raise Err("امکان افزودن اینباند غیرفعال وجود ندارد")
+    if not any(r["enabled"] and not r["exclude_sub"] for r in found.values()):
+        raise Err("حداقل یک اینباند فعال و قابل نمایش در ساب انتخاب کنید")
+    return name.strip(), ids
+
+
+def _protect_inbounds(ids):
+    for iid in ids:
+        row = q("""SELECT g.name FROM client_groups g JOIN group_inbounds gi ON g.id=gi.group_id
+                   WHERE gi.inbound_id=? LIMIT 1""",(iid,),True)
+        if row:
+            raise Err(f"ابتدا اینباند را از گروه «{row['name']}» خارج کنید")
+
+
+def _prepare_members(ids, target):
+    """Sign missing certificates outside SQLite. Recheck the snapshot before writing."""
+    current = {cid:client_inbounds(cid) for cid in ids}
+    certs = {}
+    if target is not None:
+        for iid in sorted(target):
+            ib = q("SELECT * FROM inbounds WHERE id=?",(iid,),True)
+            if not ib or mt_shared(ib):
+                raise Err("یک اینباند گروه دیگر قابل استفاده نیست")
+            if is_ovpn(ib):
+                for cid in ids:
+                    if iid not in current[cid]:
+                        certs[cid,iid] = _issue_cert(ib)
+    return current,certs
+
+
+def _set_members(gid, target, prepared):
+    """Inside transaction(). Never rebuild links that the old and new sets share."""
+    current, certs = prepared
+    affected = set()
+    added = set()
+    rows = {r["id"]:r for r in q("SELECT * FROM inbounds") if target and r["id"] in target}
+    free4 = {}
+    for cid, old in current.items():
+        if client_inbounds(cid)!=old:
+            raise Err("اتصال‌های کاربر تغییر کرده‌اند. صفحه را تازه کنید")
+        if target is not None:
+            for iid in sorted(target-old):
+                ib = rows[iid]
+                if ib["proto"]=="wg":
+                    # Allocate in one pass for the entire cohort, inside the write transaction.
+                    if iid not in free4:
+                        net=ipaddress.ip_interface(ib["address4"])
+                        used={r[0] for r in q("SELECT ip4 FROM client_inbound WHERE inbound_id=?",(iid,))}
+                        free4[iid]=_free_addresses(net.network,used,str(net.ip))
+                    x("INSERT INTO client_inbound(client_id,inbound_id,ip4) VALUES(?,?,?)",
+                      (cid,iid,next(free4[iid])))
+                else:
+                    add_or_update_link(cid,ib,{},sync=False)
+                if is_ovpn(ib):
+                    _store_cert(cid,ib,certs.get((cid,iid)))
+                else:
+                    added.add(iid)
+            for iid in old-target:
+                x("DELETE FROM client_inbound WHERE client_id=? AND inbound_id=?",(cid,iid))
+            affected.update(old ^ target)
+        x("UPDATE clients SET group_id=? WHERE id=?",(gid,cid))
+    for iid in sorted(added):
+        sync_inbound_clients(iid)
+    return affected
+
+
+def _move_plan(ids, gid):
+    require_active_admin()
+    previous = {cid:owned(cid)["group_id"] for cid in ids}
+    target = _check_group_target(gid) if gid is not None else None
+    return previous,target,_prepare_members(ids,target)
+
+
+def _move_apply(gid, plan):
+    previous,target,prepared = plan
+    require_active_admin()
+    if any(owned(cid)["group_id"]!=old for cid,old in previous.items()):
+        raise Err("عضویت کاربر تغییر کرده است. فهرست را تازه کنید")
+    if gid is not None and _check_group_target(gid)!=target:
+        raise Err("گروه تغییر کرده است. دوباره تلاش کنید")
+    return _set_members(gid,target,prepared)
+
+
+@app.get("/api/v1/groups")
+@auth_any
+def v1_groups():
+    return jsonify(groups=group_list())
+
+
+@app.get("/api/groups")
+@auth
+def groups_get():
+    return jsonify(groups=group_list(True))
+
+
+@app.post("/api/groups")
+@app.put("/api/groups/<int:gid>")
+@auth
+@_write_inbound
+def group_save(gid=None):
+    data = body()
+    existing = gid is not None
+    old = q("SELECT * FROM client_groups WHERE id=?",(gid,),True) if existing else None
+    if existing and not old:
+        abort(404)
+    previous = _group_ids(gid) if existing else set()
+    name, target = _group_input(data,previous)
+    members = _group_members(gid) if existing else []
+    if existing and (data.get("revision",old["revision"])!=old["revision"] or
+                     data.get("client_count",len(members))!=len(members)):
+        return jsonify(error="گروه یا تعداد اعضا تغییر کرده است. صفحه را تازه کنید"),409
+    prepared = _prepare_members(members,target) if previous!=target and members else None
+    affected = set()
+    with transaction():
+        if existing and (_group_members(gid)!=members or
+                         q("SELECT * FROM client_groups WHERE id=?",(gid,),True)!=old):
+            raise Err("گروه حین ویرایش تغییر کرده است. دوباره تلاش کنید")
+        if q("SELECT 1 FROM client_groups WHERE name=? AND id!=?",(name,gid or 0),True):
+            raise Err("این نام گروه از قبل وجود دارد")
+        if existing:
+            x("UPDATE client_groups SET name=?,revision=revision+1 WHERE id=?",(name,gid))
+        else:
+            gid = x("INSERT INTO client_groups(name) VALUES(?)",(name,))
+        if previous!=target:
+            x("DELETE FROM group_inbounds WHERE group_id=?",(gid,))
+            _db.executemany("INSERT INTO group_inbounds(group_id,inbound_id) VALUES(?,?)",
+                            [(gid,iid) for iid in sorted(target)])
+            if prepared:
+                affected = _set_members(gid,target,prepared)
+    return jsonify(ok=True,id=gid,count=len(members),warn=apply_many(affected)), (200 if existing else 201)
+
+
+@app.delete("/api/groups/<int:gid>")
+@auth
+@_write_inbound
+def group_delete(gid):
+    with transaction():
+        if not q("SELECT 1 FROM client_groups WHERE id=?",(gid,),True):
+            abort(404)
+        if q("SELECT 1 FROM clients WHERE group_id=? LIMIT 1",(gid,),True):
+            raise Err("این گروه عضو دارد. ابتدا کاربران را منتقل یا از گروه خارج کنید")
+        x("DELETE FROM client_groups WHERE id=?",(gid,))
+    return jsonify(ok=True)
+
+
+@app.put("/api/v1/clients/<int:cid>/group")
+@auth_any
+def client_group_update(cid):
+    data=body()
+    if set(data)!={"group_id"}:
+        raise Err("فقط group_id را ارسال کنید")
+    gid=data["group_id"]
+    plan=_move_plan([cid],gid)
+    with transaction():
+        touched=_move_apply(gid,plan)
+    return jsonify(ok=True,warn=apply_many(touched),client=_v1_client(cid))
+
+
+
 def _bulk_inbounds(rows, targets, attach):
     if (not isinstance(targets, list) or not 1 <= len(targets) <= 32
             or any(type(i) is not int or not 0 < i < 2**63 for i in targets)
@@ -6390,6 +6647,8 @@ def _prepare_bulk_certs(ids, targets):
 
 def _bulk_links(rows, targets, attach, certs):
     """Recheck all membership and issuer data inside the bulk transaction."""
+    if any(row["group_id"] is not None for row in rows):
+        raise Err("برای کاربر عضو گروه، خود گروه را تغییر دهید یا ابتدا کاربر را از گروه خارج کنید")
     inbounds = _bulk_inbounds(rows, targets, attach)
     current = {r["id"]: client_inbounds(r["id"]) for r in rows}
     if not attach:
@@ -6428,6 +6687,14 @@ def client_bulk():
     if (not isinstance(ids, list) or not 1 <= len(ids) <= 100
             or any(type(i) is not int or not 0 < i < 2**63 for i in ids) or len(set(ids)) != len(ids)):
         raise Err("بین ۱ تا ۱۰۰ کاربر متفاوت انتخاب کنید")
+    if action in ("group","ungroup"):
+        if action=="group" and data.get("group_id") is None:
+            raise Err("یک گروه انتخاب کنید")
+        gid=data["group_id"] if action=="group" else None
+        plan=_move_plan(ids,gid)
+        with transaction():
+            affected=_move_apply(gid,plan)
+        return jsonify(ok=True,count=len(ids),warn=apply_many(affected))
     linking = action in ("attach", "detach")
     if linking and g.role != "super":
         return jsonify(error="مدیریت گروهی اتصال‌ها فقط برای مدیر اصلی در دسترس است"), 403
@@ -7075,6 +7342,7 @@ def state_super():
     ups = up_ifaces()
     _, _, ver, aver, iface = _PROBE_STATE
     return jsonify(
+        groups=group_list(True),
         inbounds=[ser_inbound(r, ups) for r in q("SELECT * FROM inbounds ORDER BY id")],
         clients=serialize_clients(q("SELECT * FROM clients ORDER BY id DESC")),
         settings=dict(public_url=setting("public_url"), sub_title=setting("sub_title", "WireGuard"), sub_telegram=setting("sub_telegram", ""),
@@ -7109,7 +7377,7 @@ def state_admin():
                 up=r["name"] in ups, exclude_sub=r["exclude_sub"], proto=r["proto"] or "wg", psk=r["psk"] if is_l2tp(r) else "",
                 endpoint=r["endpoint"])
            for r in q("SELECT * FROM inbounds WHERE enabled=1 ORDER BY id") if not mt_shared(r)]
-    return jsonify(role="admin", inbounds=ibs, me=ser_admin(a), settings={}, admins=[],
+    return jsonify(role="admin", groups=group_list(), inbounds=ibs, me=ser_admin(a), settings={}, admins=[],
                    clients=serialize_clients(q("SELECT * FROM clients WHERE owner_id=? ORDER BY id DESC", (g.aid,))),
                    panel=dict(user=a["username"]), server=dict(qr=bool(qrcode), now=now(), base=base_url()))
 
@@ -7349,17 +7617,6 @@ def admin_renew(aid):
     return jsonify(ok=True, warn=apply_many(admin_inbounds(aid)))
 
 
-_IB_WRITER = threading.RLock()
-
-
-def _write_inbound(fn):
-    @wraps(fn)
-    def wrapped(*args, **kwargs):
-        with _IB_WRITER:
-            return fn(*args, **kwargs)
-    return wrapped
-
-
 @app.post("/api/inbounds")
 @auth
 def inbound_create():
@@ -7448,6 +7705,7 @@ def inbound_update(iid):
 @_write_inbound
 def inbound_delete(iid):
     cur = q("SELECT * FROM inbounds WHERE id=?", (iid,), True) or abort(404)
+    _protect_inbounds([iid])
     with APPLY_LOCK:
         if teardown(cur):
             raise Err("توقف سرویس اینباند تأیید نشد. حذف انجام نشد")
@@ -7525,10 +7783,17 @@ def create_clients(d):
         old = q("SELECT id FROM clients WHERE ext_id=? AND owner_id=?", (ext, owner), True)
         if old:
             return [old["id"]], "", True
+    gid=d.get("group_id")
+    if "group_id" in d and ("links" in d or "inbounds" in d):
+        raise Err("گروه و اینباند مستقیم را هم‌زمان نفرستید")
+    target=_check_group_target(gid) if "group_id" in d else None
     links = _checked_links(d)
     if g.role == "admin":
         require_active_admin()
-        links = admin_links(0, links)
+        if target is None:
+            links = admin_links(0, links)
+    if target is not None:
+        links=[dict(inbound_id=iid) for iid in sorted(target)]
     cids, touched = [], set()
     staged = _stage_certs(links, count)
     pairs = []
@@ -7536,6 +7801,8 @@ def create_clients(d):
         priv = gen_private()
         pairs.append((priv, pub_from_private(priv)))
     with transaction():
+        if target is not None and _check_group_target(gid)!=target:
+            raise Err("گروه حین ساخت کاربر تغییر کرده است. دوباره تلاش کنید")
         for i, (priv, pub) in enumerate(pairs):
             name = b["name"] if count == 1 else f"{b['name']}-{i + 1}"
             try:
@@ -7548,6 +7815,8 @@ def create_clients(d):
                 if old:
                     return [old["id"]], "", True
                 raise
+            if gid is not None:
+                x("UPDATE clients SET group_id=? WHERE id=?",(gid,cid))
             touched |= save_links(cid, links, staged, sync=False)
             cids.append(cid)
         for iid in touched:
@@ -7571,6 +7840,9 @@ def client_create():
 def client_update(cid):
     owned(cid)
     d = body()
+    if "inbounds" in d or ("group_id" in d and "links" in d):
+        raise Err("برای انتخاب گروه فقط group_id را ارسال کنید")
+    plan=_move_plan([cid],d["group_id"]) if "group_id" in d else None
     links = _checked_links(d)
     if g.role == "admin":
         require_active_admin()
@@ -7579,6 +7851,8 @@ def client_update(cid):
     staged = _stage_certs(links, 1, cid)
     with transaction():
         cur = owned(cid)
+        if cur["group_id"] is not None and "links" in d:
+            raise Err("اتصال‌های این کاربر از گروه می‌آیند. گروه را ویرایش کنید")
         fields = {k: cur[k] for k in ("name", "note", "expiry", "reset_period", "max_users")}
         b = parse_client_basic({**fields, **d})
         if "limit_gb" not in d:
@@ -7586,7 +7860,10 @@ def client_update(cid):
         x("""UPDATE clients SET name=?, note=?, limit_bytes=?, expiry=?, reset_period=?, max_users=?,
              last_reset=CASE WHEN reset_period!=? THEN ? ELSE last_reset END WHERE id=?""",
           (b["name"], b["note"], b["limit_bytes"], b["expiry"], b["reset_period"], b["max_users"], b["reset_period"], now(), cid))
-        touched = save_links(cid, links, staged) if "links" in d else client_inbounds(cid)
+        if plan:
+            touched = _move_apply(d["group_id"],plan) | client_inbounds(cid)
+        else:
+            touched = save_links(cid, links, staged) if "links" in d else client_inbounds(cid)
         c = q("SELECT * FROM clients WHERE id=?", (cid,), True)
         if not c["enabled"] and c["reason"] in ("expired", "limit") and usage_state(c) == "active":
             x("UPDATE clients SET enabled=1, reason='' WHERE id=?", (cid,))
@@ -7719,6 +7996,11 @@ def v1_clients():
     cond, args = [], []
     if g.role == "admin":
         cond.append("owner_id=?"); args.append(g.aid)
+    if "group_id" in request.args:
+        gid=request.args["group_id"]
+        if not re.fullmatch(r"[1-9][0-9]{0,18}",gid):
+            raise Err("شناسهٔ گروه نامعتبر است")
+        cond.append("group_id=?"); args.append(_group_id(int(gid)))
     for key, col in (("name", "name"), ("token", "token"), ("external_id", "ext_id")):
         v = request.args.get(key)
         if v:
@@ -7956,7 +8238,7 @@ def api_docs_html(base):
                 + html.escape(s.strip("\n").replace("@@B@@", base)) + "</code></pre></div>")
 
     def ep(m, path, desc, params=(), ex=None, resp=None):
-        cls = {"GET": "get", "POST": "post", "DELETE": "del"}[m]
+        cls = {"GET": "get", "POST": "post", "PUT":"post", "DELETE": "del"}[m]
         o = f'<div class="ep"><div><span class="m {cls}">{m}</span><code>{html.escape(path)}</code></div><p>{desc}</p>'
         if params:
             o += "<table><tr><th>پارامتر</th><th>توضیح</th></tr>" + "".join(
@@ -7976,7 +8258,7 @@ def api_docs_html(base):
     H.append(code('curl -H "Authorization: Bearer sp_XXXXXXXX" @@B@@/api/v1/me'))
     H.append("<h3>احراز هویت و امنیت</h3><ul>"
              "<li>در هر درخواست یکی از این دو هدر را بفرستید: <code>Authorization: Bearer &lt;key&gt;</code> یا <code>X-API-Key: &lt;key&gt;</code>. هدر دیگری لازم نیست.</li>"
-             "<li>کلید فقط به مسیرهای <code>/api/v1/…</code> (کلاینت‌ها و لیست اینباندها) دسترسی دارد؛ تنظیمات، نودها، تانل، ادمین‌ها و کلیدها با کلید در دسترس نیستند.</li>"
+             "<li>کلید فقط به مسیرهای <code>/api/v1/…</code> (کلاینت‌ها و فهرست گروه‌ها و اینباندها) دسترسی دارد؛ تنظیمات، نودها، تانل، ادمین‌ها و کلیدها با کلید در دسترس نیستند.</li>"
              "<li>کلید را فقط روی سرور ربات/سایت نگه دارید؛ هرگز در کد سمت کاربر (مرورگر، اپ) یا پیام تلگرام نگذارید.</li>"
              "<li>حتماً آدرس پنل HTTPS باشد (دامنه و گواهی را در تب «تنظیمات» بگذارید)، وگرنه کلید روی شبکه لو می‌رود.</li>"
              "<li>هر کلید می‌تواند سقف حجم و زمان مخصوص خودش را داشته باشد؛ فقط مصرف کلاینت‌هایی که با همان کلید ساخته شده‌اند از آن کم می‌شود. تمام شدن سقف کلید، ساخت جدید را رد می‌کند و کلاینت‌های همان کلید را قطع می‌کند (<code>state: key</code>)؛ با تمدید سقف از پنل خودکار وصل می‌شوند. ادمین‌ها از همین تب کلیدهای خودشان را می‌سازند و سقفشان را کم و زیاد می‌کنند.</li>"
@@ -7986,12 +8268,21 @@ def api_docs_html(base):
     H.append(ep("GET", "/api/v1/me", "نقش کلید، سقف حجم/زمان و مصرف خودِ کلید (<code>key</code>) و برای کلید ادمین مصرف حساب ادمین (<code>account</code>) را نشان می‌دهد؛ برای چک کردن موجودی سهمیه‌ی ربات خوب است.",
                 ex='curl -H "Authorization: Bearer $KEY" @@B@@/api/v1/me',
                 resp='{"role": "admin", "key": {"name": "bot", "limit_bytes": 107374182400, "used_bytes": 52428800, "expiry": 1798000000, "state": "active", "clients": 12},\n "account": {"username": "bot", "limit_bytes": 1073741824000, "used_bytes": 52428800, "expiry": 0, "state": "active"}}'))
+    H.append("<h3>گروه‌های اشتراک</h3><p>مدیر اصلی در منوی «گروه» اینباندها را مشخص می‌کند. در ساخت کلاینت فقط <code>group_id</code> را بدهید. لینک ساب ثابت است و با تازه‌سازی ساب، تغییرات گروه به اعضا می‌رسد. مدیریت خود گروه‌ها با کلید فروش مجاز نیست.</p>")
+    H.append(ep("GET","/api/v1/groups","شناسهٔ گروه‌های قابل فروش را از اینجا بگیرید. اگر subscription_ids خالی است، آن گروه را برای فروش انتخاب نکنید. اینباندهای غیرفعال یا خارج از ساب در subscription_ids نمی‌آیند.",
+                ex='curl -H "Authorization: Bearer $KEY" @@B@@/api/v1/groups',
+                resp='{"groups":[{"id":7,"name":"اروپا","revision":1,"inbound_ids":[2,3],"active_ids":[2,3],"subscription_ids":[2,3]}]}'))
+    H.append(ep("PUT","/api/v1/clients/{id}/group","تغییر گروه یک مشتری با حفظ توکن، اعتبار، مصرف و کلید اینباندهای مشترک. اتصال‌های خارج از گروه مقصد حذف می‌شوند. برای خروج با حفظ همهٔ اتصال‌های فعلی، مقدار null بفرستید.",
+                params=[("group_id","شناسهٔ عددی گروه یا null")],
+                ex='curl -X PUT @@B@@/api/v1/clients/12/group -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d \'{"group_id":7}\''))
+    H.append("<p>در پاسخ کلاینت، group_id و group_name برای عضویت مستقیم در گروه و مقدار null برای کاربر دستی برمی‌گردد. اگر وضعیت 202 و partial=true بود، تغییر ذخیره شده ولی همگام‌سازی کامل نشده است. سفارش را دوباره نسازید و warn را بررسی کنید.</p>")
     H.append(ep("GET", "/api/v1/inbounds", "اینباندهای فعال را می‌دهد تا id هر اینباند را برای ساخت کلاینت بدانید (id را یک‌بار بردارید و در ربات ثابت بگذارید).",
                 ex='curl -H "Authorization: Bearer $KEY" @@B@@/api/v1/inbounds',
                 resp='{"inbounds": [{"id": 1, "name": "wg0", "remark": "", "proto": "wg", "port": 51820, "node_id": 0, "up": true},\n  {"id": 2, "name": "vless-de", "remark": "آلمان", "proto": "vless", "port": 443, "node_id": 1, "up": true},\n  {"id": 3, "name": "trojan-nl", "remark": "هلند", "proto": "trojan", "port": 443, "node_id": 2, "up": true}]}'))
     H.append(ep("POST", "/api/v1/clients", "یک کلاینت (یا چند تا) می‌سازد و همان لحظه کانفیگ را روی اینباندهای انتخاب‌شده اعمال می‌کند. اصلی‌ترین مسیر برای فروش.",
                 params=[("name", "نام کلاینت (الزامی)؛ مثلاً <code>tg12345-1001</code>"),
-                        ("inbounds", "لیست id اینباندها (الزامی)؛ مثلاً <code>[1, 2]</code>"),
+                        ("group_id", "شناسهٔ گروه اشتراک، مثلاً <code>7</code>. به‌تنهایی بفرستید."),
+                        ("inbounds", "برای سازگاری با ربات‌های قدیمی، به‌جای group_id می‌توانید فهرست اتصال دستی بدهید. این کاربر از تغییرات گروه پیروی نمی‌کند."),
                         ("limit_gb", "حجم به گیگابایت؛ 0 یا نفرستادن = نامحدود"),
                         ("days", "اعتبار به روز، از همین الان؛ 0 یا نفرستادن = بدون انقضا. (یا به‌جایش <code>expiry</code> = Unix timestamp)"),
                         ("external_id", "شناسه‌ی سفارش شما (پیشنهاد قوی). اگر همین سفارش دوباره بیاید (مثلاً درگاه دوبار callback بزند) کلاینت تکراری ساخته نمی‌شود و همان قبلی با <code>existing: true</code> برمی‌گردد."),
@@ -7999,11 +8290,11 @@ def api_docs_html(base):
                         ("reset_period", "<code>daily</code> / <code>weekly</code> / <code>monthly</code> برای ریست خودکار ترافیک؛ خالی = بدون ریست"),
                         ("max_users", "حداکثر کاربر هم‌زمان؛ 0 یا نفرستادن = نامحدود. مثلاً <code>1</code> یعنی فقط یک دستگاه/آی‌پی هم‌زمان (توضیح کامل در بخش «محدودیت کاربر هم‌زمان»)"),
                         ("count", "تعداد کلاینت (پیش‌فرض 1، حداکثر 200)؛ با <code>external_id</code> فقط 1")],
-                ex='curl -X POST @@B@@/api/v1/clients \\\n  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \\\n  -d \'{"name": "tg12345-1001", "limit_gb": 30, "days": 30, "inbounds": [1, 2], "external_id": "1001", "note": "tg:12345"}\'',
-                resp='{"ok": true, "existing": false, "warn": "",\n "clients": [{"id": 12, "name": "tg12345-1001", "state": "active", "enabled": 1,\n   "limit_bytes": 32212254720, "up_bytes": 0, "down_bytes": 0, "expiry": 1795000000,\n   "token": "Ab3xYz...", "sub_url": "@@B@@/sub/Ab3xYz...", "custom_sub_url": "", "ext_id": "1001", "max_users": 1,\n   "links": [{"inbound_id": 2, "ib_name": "vless-de", "proto": "vless", "vlink": "vless://..."},\n    {"inbound_id": 3, "ib_name": "trojan-nl", "proto": "trojan", "vlink": "trojan://..."}]}]}'))
+                ex='curl -X POST @@B@@/api/v1/clients \\\n  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \\\n  -d \'{"name": "tg12345-1001", "limit_gb": 30, "days": 30, "group_id": 7, "external_id": "1001", "note": "tg:12345"}\'',
+                resp='{"ok": true, "existing": false, "warn": "",\n "clients": [{"id": 12, "name": "tg12345-1001", "group_id": 7, "group_name": "اروپا", "state": "active", "enabled": 1,\n   "limit_bytes": 32212254720, "up_bytes": 0, "down_bytes": 0, "expiry": 1795000000,\n   "token": "Ab3xYz...", "sub_url": "@@B@@/sub/Ab3xYz...", "custom_sub_url": "", "ext_id": "1001", "max_users": 1,\n   "links": [{"inbound_id": 2, "ib_name": "vless-de", "proto": "vless", "vlink": "vless://..."},\n    {"inbound_id": 3, "ib_name": "trojan-nl", "proto": "trojan", "vlink": "trojan://..."}]}]}'))
     H.append(ep("GET", "/api/v1/clients", "لیست کلاینت‌ها (کلید ادمین فقط کلاینت‌های خودش را می‌بیند). برای نمایش وضعیت و مصرف به مشتری یا پیدا کردن کلاینت از روی سفارش.",
                 params=[("external_id", "پیدا کردن کلاینت یک سفارش"), ("name", "نام دقیق"), ("token", "توکن داخل لینک اشتراک (مشتری لینکش را بفرستد، شما کلاینتش را پیدا کنید)"),
-                        ("q", "جستجو در نام و یادداشت (مثلاً آیدی تلگرام)"), ("limit / offset", "صفحه‌بندی؛ پیش‌فرض 50، حداکثر 200")],
+                        ("q", "جستجو در نام و یادداشت (مثلاً آیدی تلگرام)"), ("group_id","فیلتر شناسهٔ گروه"), ("limit / offset", "صفحه‌بندی؛ پیش‌فرض 50، حداکثر 200")],
                 ex='curl -H "Authorization: Bearer $KEY" "@@B@@/api/v1/clients?q=tg:12345"',
                 resp='{"total": 1, "clients": [ {…مثل بالا…} ]}'))
     H.append(ep("GET", "/api/v1/clients/{id}", "اطلاعات و مصرف یک کلاینت. مصرف = <code>up_bytes + down_bytes</code>. <code>state</code> یکی از: <code>active</code>، <code>expired</code> (زمان تمام)، <code>limit</code> (حجم تمام)، <code>disabled</code>، <code>admin</code> (سقف ادمین صاحبش تمام شده).",
@@ -8044,7 +8335,7 @@ import requests
 
 PANEL = "@@B@@"
 KEY = "sp_XXXXXXXX"          # فقط روی سرور ربات؛ بهتر است از متغیر محیطی بخوانید
-INBOUNDS = [1, 2]            # id اینباندهایی که به مشتری داده می‌شود (از /api/v1/inbounds)
+GROUP_ID = 7                 # شناسهٔ گروه محصول از /api/v1/groups را جایگزین کنید
 
 _s = requests.Session()
 _s.headers["Authorization"] = "Bearer " + KEY
@@ -8063,7 +8354,7 @@ def call(method, path, **kw):
 
 def create_client(name, gb, days, order_id, note="", max_users=0):
     d = call("POST", "/clients", json={
-        "name": name, "limit_gb": gb, "days": days, "inbounds": INBOUNDS,
+        "name": name, "limit_gb": gb, "days": days, "group_id": GROUP_ID,
         "external_id": str(order_id), "note": note, "max_users": max_users})   # max_users: 0 = نامحدود
     return d["clients"][0]
 
@@ -8182,7 +8473,7 @@ def callback():
 const r = await fetch("@@B@@/api/v1/clients", {
   method: "POST",
   headers: { Authorization: "Bearer " + process.env.PANEL_KEY, "Content-Type": "application/json" },
-  body: JSON.stringify({ name: "web-1001", limit_gb: 30, days: 30, inbounds: [1, 2], external_id: "1001" }),
+  body: JSON.stringify({ name: "web-1001", limit_gb: 30, days: 30, group_id: 7, external_id: "1001" }),
 });
 const data = await r.json();
 if (!r.ok) throw new Error(data.error);
@@ -8194,7 +8485,7 @@ $ch = curl_init("@@B@@/api/v1/clients");
 curl_setopt_array($ch, [
   CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true,
   CURLOPT_HTTPHEADER => ["Authorization: Bearer " . getenv("PANEL_KEY"), "Content-Type: application/json"],
-  CURLOPT_POSTFIELDS => json_encode(["name" => "web-1001", "limit_gb" => 30, "days" => 30, "inbounds" => [1, 2], "external_id" => "1001"]),
+  CURLOPT_POSTFIELDS => json_encode(["name" => "web-1001", "limit_gb" => 30, "days" => 30, "group_id" => 7, "external_id" => "1001"]),
 ]);
 $data = json_decode(curl_exec($ch), true);
 echo $data["clients"][0]["sub_url"];
@@ -9381,6 +9672,19 @@ button.raw.m{background:transparent}
 @media(max-width:450px){.metric .spark{max-width:32%}.metric .nums{gap:3px}.metric .nums strong{font-size:clamp(19px,6.1vw,25px)}.stamp13{display:none}.add{white-space:nowrap}.nrow{padding-inline:10px;gap:4px}.nrow.th{font-size:11px}.client13 .rr{gap:5px}.quick{height:49px}.server13 .use{white-space:nowrap}}
 .tabs13 button{text-align:center}.rail{scrollbar-width:thin}.nrow .ping{direction:ltr}.metric .rr strong{font-variant-numeric:tabular-nums}.raw:focus-visible{outline-offset:-2px}
 
+
+.gpGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(345px,100%),1fr));gap:15px}
+.gpCard,.gpEmpty{padding:18px;min-width:0;overflow-wrap:anywhere}
+.gpEmpty{text-align:center;padding:36px 22px}
+.gpCard .rr{gap:12px;margin-bottom:12px}.gpCard .rr>bdi{font-size:17px;font-weight:700}
+.gpIcon{display:grid;place-items:center;width:40px;height:40px;background:var(--field);color:var(--accent);border-radius:13px;flex-shrink:0}
+.gpChips{display:flex;flex-wrap:wrap;gap:7px;margin:12px 0}
+.gpChip{padding:4px 10px;border-radius:9px;border:1px solid var(--line);font-size:13px}
+.gpChip small,.gpPick small{color:var(--mut);font-size:11px}
+.gpPick{display:flex;align-items:center;gap:12px;padding:12px 4px;cursor:pointer;margin:0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.gpPick input[type=checkbox]{appearance:auto;-webkit-appearance:checkbox;width:19px;height:19px;accent-color:var(--acc);flex-shrink:0}.gpPick input[type=checkbox]::after{display:none}.gpPick span{flex:1}
+.gpPick span small{display:block}.gpPick:has(:checked){color:var(--accent)}
+.gpList{max-height:37vh;overflow:auto}.gpList+.mut{margin-top:15px}
 """ + FONT_CSS + r"""</style></head><body><div id="app"></div><div id="toast"></div>
 <script>
 const $=s=>document.querySelector(s);
@@ -9469,12 +9773,14 @@ function subStatus(){return `<button id="subStatus" title="آزمون مسیر �
 
 
 const STL={active:['فعال','ok'],disabled:['غیرفعال',''],expired:['منقضی','bad'],limit:['اتمام حجم','bad'],admin:['غیرفعال (ادمین)','bad'],key:['غیرفعال (سقف کلید)','bad']};
-const NAV=[['home','داشبورد','pulse',''],['sta','سلامت سیستم','pulse','وضعیت لحظه‌ای سرور و وایرگارد: CPU، رم، دیسک، سرعت شبکه و اتصال‌ها.'],['cli','کاربران','users','هر کلاینت می‌تواند عضو چند اینباند باشد.'],['inb','اینباندها','layers','هر اینباند یک اینترفیس وایرگارد است.'],['nod','نودها','server','نود = سرور جداگانه با لوکیشن خودش. اینباندهای VLESS روی هر نود ساخته می‌شوند و همه در یک لینک ساب جمع می‌شوند.'],['adm','ادمین‌ها','admin','ادمین‌ها فقط کلاینت می‌سازند و کلاینت‌های خودشان را مدیریت می‌کنند؛ برای هرکدام حجم و زمان تعیین کنید.'],['set','تنظیمات','settings','دامنه، پورت، حساب مدیر و تنظیمات اشتراک پنل را از اینجا مدیریت کنید.']];
+UI.group17='<path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M8 12h8M8 16h5"/>';
+const NAV=[['home','داشبورد','pulse',''],['sta','سلامت سیستم','pulse','وضعیت لحظه‌ای سرور و وایرگارد: CPU، رم، دیسک، سرعت شبکه و اتصال‌ها.'],['cli','کاربران','users','برای هر کلاینت یک گروه اشتراک انتخاب کنید.'],['inb','اینباندها','layers','هر اینباند یک اینترفیس وایرگارد است.'],['nod','نودها','server','نود = سرور جداگانه با لوکیشن خودش. اینباندهای VLESS روی هر نود ساخته می‌شوند و همه در یک لینک ساب جمع می‌شوند.'],['adm','ادمین‌ها','admin','ادمین‌ها فقط کلاینت می‌سازند و کلاینت‌های خودشان را مدیریت می‌کنند؛ برای هرکدام حجم و زمان تعیین کنید.'],['set','تنظیمات','settings','دامنه، پورت، حساب مدیر و تنظیمات اشتراک پنل را از اینجا مدیریت کنید.']];
 NAV.push(['tun','تانل','tun','ساخت و مدیریت تانل BackPack بین سرور ایران و خارج؛ هر سمت می‌تواند همین سرور، یکی از نودها یا سرور دیگری با SSH باشد.']);
 NAV.push(['tor','Tor','tor','لوکیشن‌های Tor روی همین سرور (بدون سرور دوم): کشور را انتخاب کنید، پینگ‌ها را ببینید و با یک کلیک اینباند آن کشور را بسازید.']);
 NAV.push(['api','API و مستندات','api','اتصال پنل به ربات تلگرام یا سایت برای فروش خودکار: کلید API بسازید و طبق مستندات زیر کلاینت بسازید، تمدید کنید و لینک اشتراک را تحویل بدهید.']);
 const NAV_A=[['cli','کاربران','users','کلاینت‌های خودتان را اینجا بسازید و مدیریت کنید.'],['api','API و مستندات','api','کلید API خودتان را بسازید، سقف حجم و زمانش را کم و زیاد کنید و ربات یا سایتتان را وصل کنید؛ مصرف فقط از کلاینت‌هایی که با همان کلید ساخته می‌شوند کم می‌شود.']];
-NAV.sort((a,b)=>['home','cli','inb','nod','tun','sta','adm','api','tor','set'].indexOf(a[0])-['home','cli','inb','nod','tun','sta','adm','api','tor','set'].indexOf(b[0]));
+NAV.push(['grp','گروه','group17','اینباندها را یک‌بار در گروه انتخاب و اشتراک اعضا را هم‌زمان مدیریت کنید.']);
+NAV.sort((a,b)=>['home','cli','inb','grp','nod','tun','sta','adm','api','tor','set'].indexOf(a[0])-['home','cli','inb','grp','nod','tun','sta','adm','api','tor','set'].indexOf(b[0]));
 const isA=()=>S&&S.role==='admin';
 function fmtUp(sec){sec=Math.max(0,sec|0);const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60);return d?d+'d '+h+'h':h?h+'h '+m+'m':m+'m'}
 function statusBar(){const u=(S.panel&&S.panel.upd)||{},vl=S.inbounds.filter(i=>i.proto==='vless'||i.proto==='ss'||i.proto==='trojan'),vu=vl.filter(i=>i.up).length;
@@ -9501,7 +9807,7 @@ function statusModal(){const u=S.panel.upd||{};
   finally{btn.disabled=false;btn.textContent='بررسی دوباره'}
  }}
 
-const pageIcon={home:'layout-dashboard',sta:'activity',cli:'users',nod:'server',inb:'layers',api:'key-round',adm:'shield-check',set:'settings',tor:'globe',tun:'waypoints'};
+const pageIcon={home:'layout-dashboard',sta:'activity',cli:'users',nod:'server',inb:'layers',grp:'group17',api:'key-round',adm:'shield-check',set:'settings',tor:'globe',tun:'waypoints'};
 const userDays=c=>c.expiry?Math.ceil((c.expiry-S.server.now)/86400):null;
 const near=c=>c.state==='active'&&userDays(c)>0&&userDays(c)<=3;
 const crowded=c=>c.state==='active'&&c.limit_bytes>0&&(c.up_bytes+c.down_bytes)>=c.limit_bytes*.9;
@@ -9520,7 +9826,7 @@ function alerts(){
 }
 function navTo(key,f='all'){
  if(key==='status'){statusModal();return}
- TAB=key;filterState=f;CQ='';CP=1;CF='all';chosen.clear();selecting=false;
+ TAB=key;filterState=f;groupFilter='all';CQ='';CP=1;CF='all';chosen.clear();selecting=false;
  render();window.scrollTo(0,0)
 }
 function sheet(items,title){
@@ -9549,10 +9855,11 @@ function menuItems(){return (isA()?NAV_A:NAV).map(([key,label])=>({key,label})).
 function render(){
  const NV=isA()?NAV_A:NAV;
  if(!NV.some(n=>n[0]===TAB))TAB='cli';
+ if(groupFilter!=='all'&&groupFilter!=='0'&&!groupById(groupFilter))groupFilter='all';
  const cur=NV.find(n=>n[0]===TAB);
  const name=S.panel.user||'',notice=alerts(),phone=isA()?['cli','api']:['home','cli','nod'];
  const avatar=`<span class="avatar">${esc(name.slice(0,1).toUpperCase())}</span>`;
- const draw={home:dashHTML,cli:cliHTML,sta:staHTML,adm:admHTML,inb:inbHTML,nod:nodHTML,api:apiHTML,tun:tunHTML,tor:torHTML,set:setHTML};
+ const draw={home:dashHTML,cli:cliHTML,sta:staHTML,adm:admHTML,inb:inbHTML,grp:groupsHTML,nod:nodHTML,api:apiHTML,tun:tunHTML,tor:torHTML,set:setHTML};
  const buttons=NV.map(([k,label])=>`${k==='adm'?'<div class="group">ابزارها و تنظیمات</div>':''}<button class="navitem raw ${k===TAB?'sel':''}" onclick="navTo('${k}')">${ico(pageIcon[k],20)}${label}</button>`).join('');
  $('#app').innerHTML=`<div class="studio"><aside class="rail">${mark}<div class="group">مدیریت</div>${buttons}
  <div class="spacer"></div>${isA()?'':`<button class="version raw" onclick="statusModal()">${ico('circle-check',16)}${S.panel.upd.available?'آپدیت موجود است':'نسخهٔ پنل'}<b dir="ltr">v${esc(S.panel.upd.current)}</b></button>`}
@@ -9826,6 +10133,73 @@ function nodProg(m,job){const box=m.querySelector('#ndF');m.querySelector('#nd_s
   (d.state=='done'?'<div class="b ok" style="margin-top:10px">نود اضافه شد. حالا موقع ساخت اینباند VLESS می‌توانید آن را انتخاب کنید.</div>':d.state=='failed'?'<div class="b bad" style="margin-top:10px">افزودن نود ناموفق بود.</div>':'');
   if(d.state=='run')setTimeout(loop,1500);else load()};loop()}
 /* ---------- اینباندها ---------- */
+let groupFilter='all';
+const groupById=id=>S.groups.find(g=>g.id===+id);
+function groupOptions(id){
+ return S.groups.map(g=>`<option value="${g.id}" ${g.id===id?'selected':''} ${!g.subscription_ids.length&&g.id!==id?'disabled':''}>${esc(g.name)} · ${fa(g.subscription_ids.length)} در ساب</option>`).join('')
+}
+function groupChips(ids){
+ return ids.map(id=>S.inbounds.find(i=>i.id===id)).filter(Boolean).map(i=>`<span class="gpChip"><bdi>${esc(i.name)}</bdi> <small>${esc(i.awg?'AWG':i.proto.toUpperCase())}${!i.enabled?' · غیرفعال':i.exclude_sub?' · خارج ساب':''}</small></span>`).join('')
+}
+function showMembers(id){
+ navTo('cli');groupFilter=String(id);render()
+}
+function groupsHTML(){
+ return `<div class="bar2"><span class="mut">${fa(S.groups.length)} گروه</span><button class="p" onclick="groupEditor()">+ گروه جدید</button></div>
+ <p class="mut">با ویرایش اینباندهای گروه، اعضا با به‌روزرسانی همان لینک ساب، فهرست جدید را دریافت می‌کنند.</p>
+ <div class="gpGrid">${S.groups.map(g=>`<article class="pane gpCard">
+ <div class="rr"><span class="gpIcon">${ico('group17',21)}</span><bdi>${esc(g.name)}</bdi><span class="spacer"></span><button class="raw link" title="کپی شناسه برای API" onclick="copy('${g.id}')">#${g.id} ${ico('copy',14)}</button></div>
+ <div class="rr"><button class="raw link" onclick="showMembers(${g.id})">${fa(g.client_count)} عضو</button><span class="mut">${fa(g.inbound_ids.length)} اینباند · ${fa(g.subscription_ids.length)} در ساب</span></div>
+ <div class="gpChips">${groupChips(g.inbound_ids)}</div>
+ <div class="acts"><button class="s" onclick="groupEditor(${g.id})">ویرایش گروه</button><button class="s" onclick="showMembers(${g.id})">اعضا</button>
+ <button class="s d" onclick="deleteGroup(${g.id})">حذف</button></div></article>`).join('')}</div>
+ ${S.groups.length?'':`<div class="pane gpEmpty">${ico('group17',36)}<h3>اولین گروه را بسازید</h3><p class="mut">مثلاً «اروپا» را بسازید، اینباندهای دلخواه را تیک بزنید و هنگام ساخت کاربر همین گروه را انتخاب کنید.</p>
+ ${S.inbounds.some(i=>acceptsClient(i)&&i.enabled&&!i.exclude_sub)?'':'<button class="s" onclick="navTo(\'inb\')">مدیریت اینباندها</button>'}</div>`}`
+}
+function deleteGroup(id){
+ const g=groupById(id);
+ if(g.client_count)return toast('ابتدا اعضا را منتقل یا از گروه خارج کنید',1);
+ if(confirm('گروه «'+g.name+'» حذف شود؟ خود اینباندها باقی می‌مانند.'))act(()=>api('/groups/'+id,'DELETE'),'گروه حذف شد')
+}
+function groupEditor(id=0,resume=false){
+ const g=groupById(id),old=g?.inbound_ids||[];
+ const list=S.inbounds.filter(acceptsClient);
+ const m=modal(`<h2>${g?'ویرایش گروه':'گروه جدید'}</h2><div class="fg"><label for="gName">نام گروه</label><input id="gName" maxlength="64" dir="auto" placeholder="مثلاً اروپا" value="${esc(g?.name||'')}"></div>
+ <div class="rr"><h4>اینباندهای گروه</h4><span class="spacer"></span><small id="gCount"></small></div>
+ <div class="fg"><input id="gSearch" type="search" placeholder="جستجوی نام، پروتکل یا نود"></div>
+ <div class="gpList">${list.map(i=>`<label class="gpPick"><input type="checkbox" value="${i.id}" ${old.includes(i.id)?'checked':''} ${!i.enabled&&!old.includes(i.id)?'disabled':''}><span><bdi>${esc(i.name)}</bdi><small>${esc(i.awg?'AWG':i.proto.toUpperCase())} · ${esc(i.node_id?nodName(i.node_id):'سرور اصلی')} ${esc(i.remark||'')}</small></span>
+ <small>${!i.enabled?'غیرفعال':i.exclude_sub?'خارج از ساب':'در ساب'}</small></label>`).join('')||'ابتدا یک اینباند قابل اتصال بسازید.'}</div>
+ <p id="gImpact" class="mut"></p><div class="mfoot"><button class="s">انصراف</button><button class="p">ذخیره گروه</button></div>`);
+ const picked=()=>Array.from(m.querySelectorAll('.gpPick input:checked'),e=>+e.value);
+ const impact=()=>{
+  const ids=picked(),added=ids.filter(i=>!old.includes(i)),removed=old.filter(i=>!ids.includes(i));
+  m.querySelector('#gCount').textContent=fa(ids.length)+' انتخاب';
+  m.querySelector('#gImpact').textContent=g?fa(g.client_count)+' عضو · '+fa(added.length)+' افزوده و '+fa(removed.length)+' حذف می‌شود. لینک ساب ثابت می‌ماند.':'حداقل یک اینباند فعال داخل ساب انتخاب کنید. پروکسی عمومی قابل انتخاب نیست.';
+  return {ids,added,removed}
+ };
+ m.querySelector('#gSearch').oninput=e=>m.querySelectorAll('.gpPick').forEach(l=>l.style.display=l.textContent.toLowerCase().includes(e.target.value.trim().toLowerCase())?'':'none');
+ m.onchange=impact;impact();
+ m.querySelector('.mfoot .s').onclick=()=>m.remove();
+ m.querySelector('.mfoot .p').onclick=async e=>{
+  const btn=e.currentTarget,name=m.querySelector('#gName').value.trim(),{ids,added,removed}=impact();
+  if(!name||!list.some(i=>ids.includes(i.id)&&i.enabled&&!i.exclude_sub))return toast('نام و حداقل یک اینباند فعال داخل ساب لازم است',1);
+  if(g?.client_count&&(added.length||removed.length)&&!confirm(m.querySelector('#gImpact').textContent+' دسترسی به اینباندهای حذف‌شده قطع می‌شود. ادامه؟'))return;
+  btn.disabled=true;
+  try{
+   const r=await api('/groups'+(id?'/'+id:''),id?'PUT':'POST',{name,inbound_ids:ids,revision:g?.revision,client_count:g?.client_count});
+   m.remove();toast(r.warn||'گروه ذخیره شد',!!r.warn);await load();
+   if(resume&&groupById(r.id))cliModal('کلاینت جدید',null,r.id)
+  }catch(err){toast(err.message,1)}finally{btn.disabled=false}
+ }
+}
+function clientGroupField(c,preset){
+ const old=c?.group_id||preset;
+ return `<div class="fg"><label for="clientGroup">گروه اشتراک</label><select id="clientGroup">
+ ${c?`<option value="">${c.group_id?'خروج از گروه و حفظ اتصال‌های فعلی':'اتصال دستی قبلی'}</option>`:'<option value="">یک گروه انتخاب کنید</option>'}
+ ${groupOptions(old)}</select><div id="groupPreview" class="gpChips"></div><small>با ویرایش گروه، ساب اعضا به‌روز می‌شود. تغییر گروه، اتصال‌های قبلی را با اعضای گروه جدید جایگزین می‌کند.</small></div>`
+}
+
+
 function inbHTML(){return `<div class="bar2"><span></span><button class="p" onclick="newInb()">+ اینباند جدید</button></div>`+
  (S.inbounds.map(i=>`<article class="card ${i.up?'up':''}"><div class="row"><h3>${esc(i.name)}<small>${esc(i.remark)}</small>${i.awg?' <span class="tag">AmneziaWG</span>':''}${i.proto==='mtproto'?' <span class="tag">Telegram · MTProto</span>':''}${i.proto==='l2tp'?' <span class="tag">L2TP/IPsec</span>':''}${i.proto==='ovpn'?' <span class="tag">OpenVPN</span>':''}${i.proto==='vless'?' <span class="tag">VLESS</span>':''}${i.proto==='ss'?' <span class="tag">Shadowsocks</span>':''}${i.proto==='trojan'?' <span class="tag">Trojan</span>':''}${(i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')&&i.xcfg&&i.xcfg.custom_sub?' <span class="tag">ساب کاستوم</span>':''}${i.node_id?` <span class="tag">نود: ${esc(nodName(i.node_id))}</span>`:''}${i.exclude_sub?' <span class="tag">خارج از ساب</span>':''}${i.xcfg&&i.xcfg.exit?` <span class="tag">${esc(String(i.xcfg.exit).replace('tor:','Tor '))}</span>`:''}</h3>
  <span class="b ${i.enabled?(i.up?'ok':'warn'):''}">${i.enabled?(S.probe_pending?'در حال بررسی':i.up?'بالا':'پایین (خطا؟)'):'غیرفعال'}</span></div>
@@ -10118,8 +10492,8 @@ function matchState(c,f){
 }
 function cliFiltered(){
  const k=CQ.trim().toLowerCase();
- return S.clients.filter(c=>matchState(c,filterState)&&(isA()||CF==='all'||(CF==='0'?!c.owner_id:String(c.owner_id)===CF))&&
-  (!k||[c.id,c.name,c.note,c.owner_id&&!isA()?admName(c.owner_id):'',...c.links.map(l=>l.ip4+' '+l.ib_name)].join(' ').toLowerCase().includes(k)))
+ return S.clients.filter(c=>matchState(c,filterState)&&(groupFilter==='all'||String(c.group_id||0)===groupFilter)&&(isA()||CF==='all'||(CF==='0'?!c.owner_id:String(c.owner_id)===CF))&&
+  (!k||[c.id,c.name,c.note,c.group_name,c.owner_id&&!isA()?admName(c.owner_id):'',...c.links.map(l=>l.ip4+' '+l.ib_name)].join(' ').toLowerCase().includes(k)))
 }
 const clientBy=id=>S.clients.find(c=>c.id===id);
 function actionsFor(id){
@@ -10142,7 +10516,7 @@ function cliRow(c){
  return `<div class="pane client13" style="--col:${col};--c:${colors[id%4]}"><div class="rr">
  ${selecting?`<input class="pick" type="checkbox" aria-label="انتخاب کاربر" onchange="choose(${id},this.checked)" ${chosen.has(id)?'checked':''}>`:''}
  <div class="initial ${c.online?'online':''}" title="${c.online?'آنلاین':'آفلاین'}">${esc(c.name.slice(0,1).toUpperCase())}</div>
- <button class="identity raw" onclick="editCli(${id})"><bdi>${esc(c.name)}</bdi><small dir="ltr">${esc(label||'#'+id)}</small></button>
+ <button class="identity raw" onclick="editCli(${id})"><bdi>${esc(c.name)}</bdi><small dir="auto">${c.group_name?'گروه '+esc(c.group_name)+' · ':''}${esc(label||'#'+id)}</small></button>
  <span class="spacer"></span><span class="pill">${esc(status)}</span>
  <button class="raw" aria-label="گزینه‌های کاربر" onclick="actionsFor(${id})">${ico('ellipsis-vertical',18)}</button></div>
  ${(c.note||c.owner_id&&!isA())?`<div class="note13">${!isA()&&c.owner_id?esc(admName(c.owner_id))+' · ':''}${esc(c.note||'')}</div>`:''}
@@ -10172,32 +10546,38 @@ function bulkDialog(ids){
  <div class="fg"><label>عملیات</label><select id="action13">
  <option value="renew">افزودن روز به اعتبار</option><option value="add">افزایش حجم (GB)</option><option value="set">تعیین سقف جدید (GB)</option>
  <option value="enable">فعال کردن</option><option value="disable">غیرفعال کردن</option>
- ${isA()?'':'<option value="attach">اتصال به اینباندها</option><option value="detach">جداسازی از اینباندها</option>'}</select></div>
+ <option value="group">انتقال به گروه</option><option value="ungroup">خروج از گروه با حفظ اتصال‌ها</option>
+ ${isA()||list.some(c=>c.group_id)?'':'<option value="attach">اتصال به اینباندها</option><option value="detach">جداسازی از اینباندها</option>'}</select></div>
  <div class="fg" id="qty13"><label>مقدار برای هر کاربر</label><input type="number" min="0.001" step="any" value="30" dir="ltr"></div>
  <div id="targets14" hidden><div class="fg"><label>اینباندها</label>
  ${isA()?'':S.inbounds.filter(acceptsClient).map(i=>`<label class="chk"><input type="checkbox" value="${i.id}" data-on="${+!!i.enabled}">${esc(i.name)} · ${esc(i.awg?'AWG':i.proto.toUpperCase())}${i.enabled?'':' (غیرفعال)'}</label>`).join('')||'اینباندی ثبت نشده'}</div></div>
+ <div class="fg" id="groupBulk" hidden><label>گروه مقصد</label><select><option value="">انتخاب گروه</option>${groupOptions(null)}</select></div>
  <p class="mut" id="hint13"></p>
  <div class="mfoot"><button class="s">انصراف</button><button class="p">بررسی و تأیید</button></div>`);
  const sel=m.querySelector('select'),inp=m.querySelector('input'),submit=m.querySelector('.p');
  const hints={renew:'تمدید از پایان اشتراک یا برای منقضی‌ها از امروز محاسبه می‌شود. کاربران بدون انقضا را انتخاب نکنید.',add:'این مقدار به سقف فعلی اضافه می‌شود. کاربران نامحدود را انتخاب نکنید.',set:'این مقدار جایگزین سقف قبلی، حتی برای کاربران نامحدود، می‌شود. مصرف صفر نمی‌شود.',enable:'کاربر باید اعتبار و حجم باقی‌مانده داشته باشد.',disable:'دسترسی کاربران انتخاب‌شده قطع خواهد شد.'};
  const targets=m.querySelector('#targets14');
+ const gb=m.querySelector('#groupBulk'),dest=gb.querySelector('select');
+ hints.group='اتصال‌های خارج از گروه مقصد حذف می‌شوند. لینک ساب و کلید اتصال‌های مشترک حفظ می‌شوند.';
+ hints.ungroup='اتصال‌های فعلی باقی می‌مانند و دیگر از تغییرات گروه پیروی نمی‌کنند.';
  hints.attach='کاربران به اینباندهای فعال انتخاب‌شده اضافه می‌شوند. اتصال‌های قبلی تغییری نمی‌کنند.';
  hints.detach='اتصال و کلید مختص آن حذف می‌شود. هر کاربر باید حداقل یک اینباند فعال دیگر داشته باشد.';
- sel.onchange=()=>{targets.hidden=!['attach','detach'].includes(sel.value);
+ sel.onchange=()=>{gb.hidden=sel.value!=='group';targets.hidden=!['attach','detach'].includes(sel.value);
  targets.querySelectorAll('input').forEach(e=>{e.checked=false;e.disabled=sel.value==='attach'&&e.dataset.on==='0'});
  m.querySelector('#qty13').hidden=!['renew','add','set'].includes(sel.value);m.querySelector('#hint13').textContent=hints[sel.value];inp.value=sel.value==='renew'?30:''};
  sel.onchange();
  m.querySelector('.s').onclick=()=>m.remove();
  submit.onclick=async()=>{
   const action=sel.value,amount=inp.value,needs=['renew','add','set'].includes(action);
+  if(action==='group'&&!dest.value)return toast('یک گروه انتخاب کنید',1);
   if(needs&&!(+amount>0))return toast('مقدار مثبت وارد کنید',1);
   const picked=Array.from(targets.querySelectorAll('input:checked'));
   if(!targets.hidden&&!picked.length)return toast('اینباند را انتخاب کنید',1);
   const inbound_ids=picked.map(e=>+e.value);
-  if(!confirm(sel.selectedOptions[0].text+' '+(needs?amount:picked.map(e=>e.parentElement.textContent).join('، '))+' برای '+fa(ids.length)+' کاربر اعمال شود؟'))return;
+  if(!confirm(sel.selectedOptions[0].text+' '+(action==='group'?dest.selectedOptions[0].text:needs?amount:picked.map(e=>e.parentElement.textContent).join('، '))+' برای '+fa(ids.length)+' کاربر اعمال شود؟'))return;
   submit.disabled=true;
   try{
-   const r=await api('/clients/bulk','POST',{action,ids,amount,inbound_ids});
+   const r=await api('/clients/bulk','POST',{action,ids,amount,inbound_ids,group_id:action==='group'?+dest.value:null});
    chosen.clear();selecting=false;m.remove();toast(r.warn||'تغییرات ذخیره شد',!!r.warn);await load()
   }catch(e){toast(e.message,1)}finally{submit.disabled=false}
  }
@@ -10219,8 +10599,9 @@ function setQ(v){CQ=v;CP=1;redrawList()}
 function goP(n){CP=n;redrawList();$('#ctool').scrollIntoView({behavior:'smooth',block:'start'})}
 function cliHTML(){
  const tabs=[['all','همه'],['online','آنلاین'],['soon','نزدیک انقضا'],['expired','منقضی'],['low','حجم کم'],['limit','اتمام حجم'],['active','فعال'],['disabled','غیرفعال']];
- return (isA()?meCard():'')+`<div class="filter13" id="ctool"><div class="find">${ico('search')}<input id="cq" type="search" dir="auto" placeholder="جستجوی نام، شناسه یا اینباند" value="${esc(CQ)}" oninput="setQ(this.value)" autocomplete="off"></div>
+ return (isA()?meCard():'')+`<div class="filter13" id="ctool"><div class="find">${ico('search')}<input id="cq" type="search" dir="auto" placeholder="جستجوی نام، گروه یا اینباند" value="${esc(CQ)}" oninput="setQ(this.value)" autocomplete="off"></div>
  <button class="s" aria-pressed="${selecting}" onclick="selecting=!selecting;chosen.clear();render()">${selecting?'لغو انتخاب':'انتخاب گروهی'}</button>
+ ${S.groups.length?`<select class="fsel" aria-label="فیلتر گروه" onchange="groupFilter=this.value;chosen.clear();CP=1;render()"><option value="all">همهٔ گروه‌ها</option><option value="0" ${groupFilter==='0'?'selected':''}>بدون گروه</option>${S.groups.map(g=>`<option value="${g.id}" ${String(g.id)===groupFilter?'selected':''}>${esc(g.name)}</option>`).join('')}</select>`:''}
  ${isA()||!S.admins.length?'':`<select class="fsel" aria-label="مدیر کاربر" onchange="CF=this.value;chosen.clear();CP=1;render()"><option value="all">همهٔ مدیران</option><option value="0" ${CF==='0'?'selected':''}>مدیر اصلی</option>${S.admins.map(a=>`<option value="${a.id}" ${CF==String(a.id)?'selected':''}>${esc(a.username)}</option>`).join('')}</select>`}</div>
  <div class="tabs13">${tabs.map(([f,l])=>`<button class="raw ${filterState===f?'picked':''}" onclick="filterState='${f}';CP=1;chosen.clear();render()">${l}</button>`).join('')}</div><div id="clist">${cliList()}</div>`
 }
@@ -10252,22 +10633,42 @@ function expiryValue(value,old){
  if(!value)return 0;
  return old&&localDate(old*1000)===value?old:Math.floor(new Date(value+'T23:59:59').getTime()/1000)
 }
-function cliModal(title,c){const vals=c?{...c,limit_gb:c.limit_bytes?+(c.limit_bytes/1024**3).toFixed(3):0}:{limit_gb:0,max_users:0,count:1};
+function cliModal(title,c,preset=null){const vals=c?{...c,limit_gb:c.limit_bytes?+(c.limit_bytes/1024**3).toFixed(3):0}:{limit_gb:0,max_users:0,count:1};
  const fields=CLI.filter(f=>!f.create||!c);
  const m=modal(`<h2>${title}</h2>${fields.map(f=>fieldHTML(f,vals,!!c)).join('')}
  <div class="fg"><label>تاریخ انقضا</label><input type="date" id="f_exp" value="${c&&c.expiry?localDate(c.expiry*1000):''}">
  <div style="margin-top:4px"><button class="s" type="button" data-d="30">+۳۰ روز</button> <button class="s" type="button" data-d="90">+۹۰ روز</button> <button class="s" type="button" data-d="0">نامحدود</button></div></div>
- <h4>اینباندها</h4>${S.inbounds.some(acceptsClient)?S.inbounds.filter(acceptsClient).map(ib=>{const L=c&&c.links.find(l=>l.inbound_id==ib.id);return linkBlock(ib,L?{...L,keepalive:L.keepalive<0?'':L.keepalive,mtu:L.mtu||''}:(!c&&ib.enabled?{}:null))}).join(''):'<div class="mut">اول یک اینباند بسازید.</div>'}
+ ${clientGroupField(c,preset)}
+ ${c&&!c.group_id?`<div id="legacyLinks"> <h4>اینباندها</h4>${S.inbounds.some(acceptsClient)?S.inbounds.filter(acceptsClient).map(ib=>{const L=c&&c.links.find(l=>l.inbound_id==ib.id);return linkBlock(ib,L?{...L,keepalive:L.keepalive<0?'':L.keepalive,mtu:L.mtu||''}:(!c&&ib.enabled?{}:null))}).join(''):'<div class="mut">اول یک اینباند بسازید.</div>'}</div>`:''}
  <div class="mfoot"><button class="s" id="mc">انصراف</button><button class="p" id="ms">${ic('save')}ذخیره</button></div>`);
+ const group=m.querySelector('#clientGroup');
+ group.onchange=()=>{
+  const selected=groupById(group.value);
+  m.querySelector('#groupPreview').innerHTML=selected?groupChips(selected.inbound_ids):'';
+  if(m.querySelector('#legacyLinks'))m.querySelector('#legacyLinks').hidden=!!group.value
+ };
+ group.onchange();
  m.querySelectorAll('[data-d]').forEach(b=>b.onclick=()=>{const d=+b.dataset.d;const e=m.querySelector('#f_exp');if(!d){e.value='';return}const base=c&&c.expiry*1000>Date.now()?c.expiry*1000:Date.now();e.value=localDate(base+d*864e5)});
  m.querySelector('#mc').onclick=()=>m.remove();
  {const ni=m.querySelector('#f_name');if(ni){const w=document.createElement('div');w.style.cssText='display:flex;gap:8px;align-items:center';ni.parentNode.insertBefore(w,ni);w.appendChild(ni);ni.style.flex='1';ni.style.minWidth='0';
   const rb=document.createElement('button');rb.type='button';rb.className='s';rb.style.whiteSpace='nowrap';rb.textContent='🎲 رندوم';rb.onclick=()=>{ni.value=rndName()};w.appendChild(rb)}}
  m.querySelector('#ms').onclick=async()=>{const o=collect(fields,!!c);const ev=m.querySelector('#f_exp').value;o.expiry=expiryValue(ev,c&&c.expiry);if(c&&Number(o.limit_gb)===vals.limit_gb)delete o.limit_gb;
-  o.links=[...m.querySelectorAll('.lk')].filter(b=>b.querySelector('.lkc').checked).map(b=>{const g=k=>b.querySelector('.l_'+k).value.trim();return{inbound_id:+b.dataset.ib,ip4:g('ip4'),allowed_ips:g('allowed_ips'),keepalive:g('keepalive'),dns:g('dns'),mtu:g('mtu'),extra_allowed:g('extra_allowed')}});
+  const gid=+group.value||null;
+  if(!c&&!gid)return toast('گروه اشتراک را انتخاب کنید',1);
+  if(!c||gid!==(c.group_id||null)){
+   if(c&&gid&&!confirm('فقط اینباندهای گروه جدید باقی بمانند؟ اتصال‌های مشترک حفظ می‌شوند.'))return;
+   o.group_id=gid
+  }else if(!gid) o.links=[...m.querySelectorAll('.lk')].filter(b=>b.querySelector('.lkc').checked).map(b=>{const g=k=>b.querySelector('.l_'+k).value.trim();return{inbound_id:+b.dataset.ib,ip4:g('ip4'),allowed_ips:g('allowed_ips'),keepalive:g('keepalive'),dns:g('dns'),mtu:g('mtu'),extra_allowed:g('extra_allowed')}});
   const btn=m.querySelector('#ms');btn.disabled=true;
   try{if(await act(()=>api(c?'/clients/'+c.id:'/clients',c?'PUT':'POST',o),'ذخیره شد'))m.remove()}finally{btn.disabled=false}}}
-function newCli(){cliModal('کلاینت جدید',null)}
+function newCli(){
+ if(!S.groups.some(g=>g.subscription_ids.length)){
+  if(isA())return toast('از مدیر اصلی بخواهید یک گروه فعال بسازد',1);
+  if(!S.inbounds.some(i=>i.enabled&&!i.exclude_sub&&acceptsClient(i))){navTo('inb');return toast('ابتدا یک اینباند فعال داخل ساب بسازید',1)}
+  return groupEditor(0,true)
+ }
+ cliModal('کلاینت جدید',null)
+}
 function editCli(id){cliModal('ویرایش کلاینت',S.clients.find(x=>x.id==id))}
 function delCli(id,n){if(confirm(`کلاینت ${n} حذف شود؟`))act(()=>api('/clients/'+id,'DELETE'),'حذف شد')}
 function subModal(id){const c=S.clients.find(x=>x.id==id);const u=c.sub_url;
