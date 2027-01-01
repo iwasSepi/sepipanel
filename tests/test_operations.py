@@ -597,3 +597,155 @@ systemctl(){ echo "$1" >> calls; if [ "$1" = is-active ] && [ "$FAIL" = 1 ]; the
                     server.shutdown()
             self.assertFalse(p._loopback_healthy())
 
+
+    def mt_inbound(self, name="tg", port=34231, **options):
+        res = self.api("inbounds",dict(proto="mtproto",name=name,port=port,mt=options,
+                                        endpoint="proxy.example.org",endpoint_port=443))
+        self.assertEqual(res.status_code,200,res.data)
+        return self.p.q("SELECT * FROM inbounds WHERE id=?",(res.get_json()["id"],),True)
+
+    def test_mt_public_secrets_and_access(self):
+        p = self.p
+        ib = self.mt_inbound(access="shared",mode="tls",domain="chat.example.net")
+        iid,key = ib["id"],ib["private_key"]
+        url = f"/ops/api/inbounds/{iid}/telegram"
+        self.assertEqual(p.app.test_client().get(url).status_code,401)
+        with patch.object(p,"mt_metrics",return_value={"shared":{"connects_curr":3}}):
+            result = self.web.get(url).get_json()
+        self.assertEqual(result["connections"],3)
+        self.assertEqual(result["link"],"https://t.me/proxy?server=proxy.example.org&port=443&secret=ee"+key+"chat.example.net".encode().hex())
+        self.assertNotIn(key,json.dumps(p.ser_inbound(ib,set())))
+        self.assertNotIn(key,self.web.get(f"/ops/api/inbounds/{iid}/conf").get_data(as_text=True))
+        self.assertNotIn(iid,[i["id"] for i in self.web.get("/ops/api/v1/inbounds").get_json()["inbounds"]])
+        self.assertEqual(self.api("v1/clients",dict(inbounds=[iid],name="no")).status_code,400)
+        with self.web.session_transaction() as s:
+            s.clear()
+            s.update(role="admin",u=3,v="0")
+        self.assertIn(self.web.get(url).status_code,(401,403))
+
+    def test_mt_personal_active_and_mixed_subscription(self):
+        p = self.p
+        ib = self.mt_inbound(max_tcp=12)
+        c = self.client(inbounds=[self.ib,ib["id"]])
+        row = p.q("SELECT * FROM client_inbound WHERE inbound_id=?",(ib["id"],),True)
+        token = row["vuuid"]
+        self.assertRegex(token,"^[0-9a-f]{32}$")
+        url = "/sub/"+c["token"]
+        link = "https://t.me/proxy?server=proxy.example.org&port=443&secret=dd"+token
+        self.assertEqual(self.web.get(url+"?format=telegram").get_data(as_text=True),link)
+        self.assertEqual(self.web.get(url+"?format=json").get_json()[1]["uri"],link.replace("https://t.me/proxy","tg://proxy"))
+        self.assertNotIn(token,self.web.get(url+"?format=raw").get_data(as_text=True))
+        self.assertIn(token,self.web.get(url+"?format=html").get_data(as_text=True))
+        self.assertIn(link,self.web.get(url+f'/{ib["id"]}.conf').get_data(as_text=True))
+        if p.qrcode:
+            self.assertEqual(self.web.get(url+f'/{ib["id"]}.svg').status_code,200)
+        cfg = p.mt_config(ib)
+        self.assertIn(token,cfg)
+        self.assertIn("USER_MAX_TCP_CONNS = {'u1': 12}",cfg)
+        self.assertNotIn(token,p.mt_config(ib,mask=True))
+        p.x("UPDATE clients SET expiry=1")
+        self.assertNotIn(token,p.mt_config(ib))
+        self.assertEqual(self.web.get(url+"?format=telegram").status_code,403)
+        self.assertNotIn(token,self.web.get(url+"?format=html").get_data(as_text=True))
+        p.x("UPDATE clients SET expiry=0,enabled=0")
+        self.assertNotIn(token,p.mt_config(ib))
+
+    def test_mt_personal_regen_and_bulk(self):
+        p = self.p
+        ib = self.mt_inbound(mode="classic")
+        iid = ib["id"]
+        r = self.api("v1/clients",dict(name="group",count=2,inbounds=[iid]))
+        clients = r.get_json()["clients"]
+        first,other = [c["links"][0]["mt"]["secret"] for c in clients]
+        self.assertNotEqual(first,other)
+        self.assertEqual(len(first),32)
+        cid = clients[0]["id"]
+        before = p.q("SELECT * FROM clients WHERE id=?",(cid,),True)
+        res = self.api(f"clients/{cid}/telegram/{iid}/rotate",{})
+        self.assertEqual(res.status_code,200,res.data)
+        self.assertNotIn(first,p.mt_config(ib))
+        self.assertIn(other,p.mt_config(ib))
+        self.assertEqual(p.q("SELECT * FROM clients WHERE id=?",(cid,),True),before)
+        p.x("UPDATE inbounds SET exclude_sub=1 WHERE id=?",(iid,))
+        self.assertFalse(self.web.get("/sub/"+before["token"]+"?format=telegram").data)
+
+    def test_mt_reject_invalid_settings_and_collisions(self):
+        p = self.p
+        data = dict(name="invalid",port=35571,proto="mtproto")
+        for opts in [dict(mode="tls",domain=""),dict(mode="bad"),dict(dual=True,listen="::1"),
+                     dict(listen="not-address"),dict(access="shared",secret="abc"),dict(rotate=True),
+                     dict(max_tcp=-1),dict(handshake=400),dict(ad_tag="not-tag"),dict(dual="false"),
+                     dict(mode="tls",domain="demo.com\nPORT=20"),dict(proxy_protocol=True),
+                     dict(extra_server="something"),dict(access="other")]:
+            with self.subTest(opts=opts):
+                self.assertEqual(self.api("inbounds",dict(data,mt=opts)).status_code,400)
+        for bad in [dict(port=p.PANEL_PORT),dict(port=65536),dict(endpoint="https://demo.org"),dict(node_id=1)]:
+            self.assertEqual(self.api("inbounds",{**data,**bad}).status_code,400)
+        ib = self.mt_inbound()
+        for port in [ib["port"],p.xray_api_port(ib)]:
+            self.assertEqual(self.api("inbounds",dict(data,port=port)).status_code,400)
+        self.assertEqual(self.api("inbounds",dict(data,port=34010)).status_code,200)  # WG uses UDP
+
+    def test_mt_update_preserves_and_rotates_secret(self):
+        p = self.p
+        ib = self.mt_inbound(access="shared")
+        iid,key = ib["id"],ib["private_key"]
+        d = dict(name="tg",proto="mtproto",mt=dict(access="shared"),port=ib["port"])
+        with patch.object(p,"teardown",return_value=""):
+            def save(opts):
+                d["mt"]=opts
+                return self.api(f"inbounds/{iid}",d,"PUT")
+            def current():
+                return p.q("SELECT private_key FROM inbounds WHERE id=?",(iid,),True)[0]
+            self.assertEqual(save(dict(mode="classic")).status_code,200)
+            self.assertEqual(current(),key)
+            self.assertEqual(save(dict(access="personal")).status_code,400)
+            with patch.object(p,"apply_inbound",side_effect=["failure",""]):
+                self.assertEqual(save(dict(rotate=True)).status_code,409)
+            self.assertEqual(current(),key)
+            self.assertEqual(save(dict(rotate=True)).status_code,200)
+            self.assertNotEqual(current(),key)
+
+    def test_mt_stats_restarts_and_quota(self):
+        p = self.p
+        ib = self.mt_inbound()
+        cid = self.client(inbounds=[ib["id"]])["id"]
+        def record(rx,tx):
+            p._mt_charge(ib,{"u"+str(cid):dict(octets_from=rx,octets_to=tx,connects_curr=1)})
+        record(10,25)
+        record(10,25)
+        record(13,30)
+        record(1,2)
+        c = p.q("SELECT * FROM clients WHERE id=?",(cid,),True)
+        self.assertEqual((c["up_bytes"],c["down_bytes"]),(14,32))
+        self.assertTrue(c["last_seen"])
+        p.x("UPDATE clients SET limit_bytes=46")
+        self.assertIn("USERS = {}",p.mt_config(ib))
+        with patch.object(p,"mt_metrics",return_value={}):
+            p.collect_stats()
+        self.assertFalse(p.q("SELECT enabled FROM clients",(),True)[0])
+
+    def test_mt_core_integrity_and_private_file(self):
+        import io
+        p = self.p
+        p.MT_DIR = str(self.root/"core")
+        p.MT_UNIT = str(self.root/"sepipanel-mt@.service")
+        p.run = lambda cmd,**kw:(0,"systemd 252","")
+        with patch.object(p.urllib.request,"urlopen",return_value=io.BytesIO(b"unexpected")):
+            with self.assertRaises(p.Err):
+                p.mt_prepare()
+        self.assertFalse(Path(p.MT_UNIT).exists())
+        core = b"# fixture only"
+        p.MT_SHA = p.hashlib.sha256(core).hexdigest()
+        with patch.object(p.urllib.request,"urlopen",return_value=io.BytesIO(core)):
+            p.mt_prepare()
+        ib = self.mt_inbound(access="shared")
+        with patch.object(p,"mt_metrics",return_value={"shared":{}}):
+            self.assertEqual(p.apply_mt(ib),"")
+            path = Path(p.mt_path(ib))
+            self.assertEqual(path.stat().st_mode & 0o777,0o600)
+            self.assertIn("METRICS_LISTEN_ADDR_IPV4 = '127.0.0.1'",path.read_text())
+            self.assertNotIn(ib["private_key"],Path(p.MT_UNIT).read_text())
+            self.assertFalse(p.mt_teardown(ib))
+            self.assertFalse(path.exists())
+

@@ -24,6 +24,13 @@ RAW="https://raw.githubusercontent.com/${REPO}/${BRANCH}/sepipanel.py"
 if [ "${1:-}" = "uninstall" ]; then
   systemctl disable --now sepipanel-watch 2>/dev/null || true
   systemctl disable --now sepipanel 2>/dev/null || true
+  # These proxies depend on the panel for quota and expiration enforcement.
+  for cfg in /opt/sepipanel-mt/config/*.py; do
+    [ -f "$cfg" ] || continue
+    iid=${cfg##*/}; iid=${iid%.py}
+    [[ "$iid" =~ ^[0-9]+$ ]] || continue
+    systemctl disable --now "sepipanel-mt@$iid.service" || echo "Check sepipanel-mt@$iid.service"
+  done
   rm -f "$SVC" "$WATCH"; systemctl daemon-reload
   echo "سرویس حذف شد. پوشهٔ $DIR (شامل دیتابیس) نگه داشته شد؛ برای پاک‌کردن کامل: rm -rf $DIR"
   exit 0
@@ -34,7 +41,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 echo ">> نصب پیش‌نیازها..."
 apt-get update -y
-apt-get install -y wireguard wireguard-tools iptables iproute2 python3 python3-pip python3-flask python3-qrcode python3-paramiko curl ca-certificates certbot
+apt-get install -y wireguard wireguard-tools iptables iproute2 python3 python3-pip python3-flask python3-qrcode python3-cryptography python3-paramiko curl ca-certificates certbot
 
 # اگر نسخه‌های apt موجود نبود، با pip نصب شود
 python3 -c "import flask" 2>/dev/null || pip3 install flask --break-system-packages

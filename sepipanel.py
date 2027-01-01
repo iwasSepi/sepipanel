@@ -42,7 +42,7 @@ AWG_DIR        = "/etc/amnezia/amneziawg"   # اینباندهای AmneziaWG
 DB_PATH        = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sepipanel.db")
 STATS_INTERVAL = 15                      # ثانیه
 PUBLIC_URL     = ""                      # مثلا https://panel.example.com ؛ خالی = خودکار
-PANEL_VERSION  = "1.5.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
+PANEL_VERSION  = "1.6.0"                 # با هر ریلیز جدید در گیت‌هاب این عدد را بالا ببرید (و تگ ریلیز را v1.0.1 بزنید)
 DEFAULT_REPO   = "iwasSepi/sepipanel"
 # ==========================================================================
 
@@ -503,7 +503,7 @@ def inbound_defaults():
                 auto_rules=1, nat_iface="", pre_up="", post_up="", pre_down="", post_down="",
                 address6_hint=f"fd42:42:{i}::1/64", exclude_sub=0, obf_enabled=0, obf={}, obf_ver="3",
                 proto="wg", psk=secrets.token_urlsafe(9), ovpn=dict(OVPN_DEFAULT), ovpn_port=1194,
-                xcfg=dict(XRAY_DEFAULT), xcfg_port=443)
+                xcfg=dict(XRAY_DEFAULT), xcfg_port=443, mt=dict(MT_DEFAULT))
 
 
 OVPN_DIR, OVPN_RUN = "/etc/openvpn/server", "/run/openvpn-server"
@@ -697,6 +697,393 @@ def _ib_node(d, cur=None):
     return nid
 
 
+
+# Telegram MTProto. Configuration only, protocol implementation stays upstream.
+MT_DIR = "/opt/sepipanel-mt"
+MT_UNIT = "/etc/systemd/system/sepipanel-mt@.service"
+MT_REF = "bd5b03cd998eee5e916c5fcea8519d6d2c331d4d"
+MT_SHA = "9ad37e6f86430eb973327d64605d6739890b4a4e2891fa72bc2f2ffb35d62e2d"
+MT_DEFAULT = dict(access="personal", mode="secure", domain="", listen="0.0.0.0", dual=False,
+                  prefer_ipv6=False, ad_tag="", max_tcp=0, handshake=10, connect=10,
+                  keepalive=600, ack=300, read=60, proxy_protocol=False)
+
+
+def is_mt(ib):
+    return ib["proto"] == "mtproto"
+
+
+def mt_of(ib):
+    cfg = json.loads(ib["xcfg"] or "{}")
+    if not isinstance(cfg, dict):
+        raise Err("تنظیمات MTProto نامعتبر است")
+    return {**MT_DEFAULT, **cfg}
+
+
+def mt_shared(ib):
+    return is_mt(ib) and mt_of(ib)["access"] == "shared"
+
+
+def _mt_host(value, domain=False):
+    host = str(value or "").strip().lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if "%" not in host:
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            if domain:
+                raise Err("دامنهٔ TLS نباید IP باشد")
+            return str(addr)
+    if (len(host) > 253 or "." not in host or host.split(".")[-1].isdigit() or
+            not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in host.split("."))):
+        raise Err("دامنه یا IP را بدون پروتکل، مسیر و پورت وارد کنید")
+    return host
+
+
+def parse_mt(d, cur=None):
+    if num(d.get("node_id"),0):
+        raise Err("MTProto روی سرور اصلی نصب می‌شود")
+    name = str(d.get("name","")).strip()
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", name):
+        raise Err("نام اینباند باید ۱ تا ۱۵ حرف انگلیسی، عدد، خط تیره، نقطه یا زیرخط باشد")
+    iid = cur["id"] if cur else 0
+    if q("SELECT 1 FROM inbounds WHERE name=? AND id!=?",(name,iid),True):
+        raise Err("نام اینباند تکراری است")
+    port = num(d.get("port"),443,1,65535,"پورت")
+    if (port in (panel_cfg()["port"], RUN["port"]) or tor_port_clash(port)
+            or any("tcp" in ib_nets(r) for r in q(
+                "SELECT * FROM inbounds WHERE port=? AND id!=? AND COALESCE(node_id,0)=0",(port,iid)))):
+        raise Err("پورت TCP قبلاً رزرو شده است")
+    ep = str(d.get("endpoint") or "").strip()
+    if ep:
+        ep = _mt_host(ep)
+    raw = d.get("mt", {})
+    if not isinstance(raw,dict) or set(raw)-set(MT_DEFAULT)-{"secret","rotate"}:
+        raise Err("گزینهٔ نامعتبر در تنظیمات MTProto")
+    old = mt_of(cur) if cur else MT_DEFAULT
+    m = {**old, **{k:v for k,v in raw.items() if k in MT_DEFAULT}}
+    if m["access"] not in ("personal","shared") or (cur and old["access"] != m["access"]):
+        raise Err("نوع دسترسی پس از ساخت قابل تغییر نیست")
+    if m["mode"] not in ("classic","secure","tls"):
+        raise Err("حالت MTProto نامعتبر است")
+    m["domain"] = _mt_host(m["domain"],True) if m["mode"]=="tls" else ""
+    if len(m["domain"])>180:
+        raise Err("نام دامنهٔ TLS بیش از حد طولانی است")
+    try:
+        m["listen"] = str(ipaddress.ip_address(str(m["listen"]).strip()))
+        if "%" in m["listen"]:
+            raise ValueError
+    except ValueError:
+        raise Err("آدرس گوش‌دادن باید IPv4 یا IPv6 معتبر باشد")
+    for field in ("dual","prefer_ipv6","proxy_protocol","rotate"):
+        if type(raw.get(field,False)) is not bool:
+            raise Err("مقدار کلیدهای MTProto باید روشن یا خاموش باشد")
+    if m["dual"] and m["listen"] != "0.0.0.0":
+        raise Err("برای دو پشته، آدرس گوش‌دادن را 0.0.0.0 بگذارید")
+    if m["proxy_protocol"] and not ipaddress.ip_address(m["listen"]).is_loopback:
+        raise Err("برای PROXY Protocol فقط 127.0.0.1 یا ::1 را انتخاب کنید")
+    m["ad_tag"] = str(m["ad_tag"] or "").strip().lower()
+    if m["ad_tag"] and not re.fullmatch("[0-9a-f]{32}",m["ad_tag"]):
+        raise Err("تگ اسپانسر باید ۳۲ رقم هگز باشد")
+    for key,low,high in (("max_tcp",0,100000),("handshake",3,60),("connect",2,60),
+                         ("keepalive",15,7200),("ack",10,3600),("read",10,3600)):
+        m[key] = num(m[key],MT_DEFAULT[key],low,high,key)
+    secret = str(raw.get("secret") or "").strip().lower()
+    if m["access"]=="shared":
+        if secret and raw.get("rotate"):
+            raise Err("یا کلید خود را وارد کنید یا تولید خودکار را انتخاب کنید")
+        if secret and (not re.fullmatch("[0-9a-f]{32}",secret) or len(set(secret))<2):
+            raise Err("Secret پایه باید ۳۲ رقم هگز تصادفی بدون پیشوند باشد")
+        if not secret:
+            secret = cur["private_key"] if cur and not raw.get("rotate") else secrets.token_hex(16)
+    elif secret or raw.get("rotate"):
+        raise Err("کلید اختصاصی برای هر کلاینت جداگانه صادر می‌شود")
+    return dict(proto="mtproto", name=name, remark=oneline(d.get("remark"))[:100], port=port,
+                endpoint=ep,endpoint_port=num(d.get("endpoint_port"),0,0,65535,"پورت عمومی"),
+                auto_rules=int(bool(d.get("auto_rules"))),exclude_sub=int(bool(d.get("exclude_sub"))),
+                xcfg=json.dumps(m,sort_keys=True),private_key=secret,public_key="",address4="",address6="",
+                dns="",mtu=0,table_="",fwmark="",pre_up="",post_up="",pre_down="",post_down="",
+                nat_iface="",use_psk=0,client_allowed_ips="",client_keepalive=0,client_mtu=0,
+                obf="",psk="",ovpn="",pki="")
+
+
+def mt_links(ib, secret):
+    m = mt_of(ib)
+    if not re.fullmatch("[a-f0-9]{32}",secret or ""):
+        raise Err("کلید MTProto معتبر نیست")
+    if m["mode"]=="tls":
+        secret = "ee"+secret+_mt_host(m["domain"],True).encode().hex()
+    elif m["mode"]=="secure":
+        secret = "dd"+secret
+    host = ib["endpoint"] or urlsplit(base_url()).hostname or ep_host(ib)
+    if host != "localhost":
+        host = _mt_host(host)
+    port = ib["endpoint_port"] or ib["port"]
+    query = "server="+quote(host,safe=":")+"&port="+str(port)+"&secret="+secret
+    return dict(link="https://t.me/proxy?"+query, uri="tg://proxy?"+query, server=host,port=port,secret=secret)
+
+
+def mt_unit(ib):
+    return "sepipanel-mt@%d.service" % int(ib["id"])
+
+
+def mt_path(ib):
+    return os.path.join(MT_DIR,"config",str(int(ib["id"]))+".py")
+
+
+def mt_up(ib):
+    return run(["systemctl","is-active","--quiet",mt_unit(ib)],timeout=5)[0]==0
+
+
+def mt_config(ib, mask=False):
+    m = mt_of(ib)
+    users = {}
+    if mt_shared(ib):
+        users["shared"] = ib["private_key"]
+    else:
+        for c in q("""SELECT c.*, ci.vuuid FROM clients c JOIN client_inbound ci ON c.id=ci.client_id
+                      WHERE ci.inbound_id=? ORDER BY c.id""",(ib["id"],)):
+            if client_state(c)=="active":
+                users["u%d"%c["id"]] = c["vuuid"]
+    if any(not re.fullmatch("[a-f0-9]{32}",token or "") for token in users.values()):
+        raise Err("کلید MTProto نامعتبر است")
+    cfg = dict(PORT=ib["port"],USERS={k:"********" for k in users} if mask else users,
+               MODES={v:m["mode"]==v for v in ("classic","secure","tls")},
+               LISTEN_ADDR_IPV4=m["listen"] if ":" not in m["listen"] else None,
+               LISTEN_ADDR_IPV6="::" if m["dual"] else m["listen"] if ":" in m["listen"] else None,
+               TLS_DOMAIN=m["domain"] or "localhost", MASK=False, FAST_MODE=False,
+               PREFER_IPV6=m["prefer_ipv6"], PROXY_PROTOCOL=m["proxy_protocol"],
+               USE_MIDDLE_PROXY=bool(m["ad_tag"]), AD_TAG="********" if mask and m["ad_tag"] else m["ad_tag"],
+               CLIENT_HANDSHAKE_TIMEOUT=m["handshake"], CLIENT_KEEPALIVE=m["keepalive"],
+               CLIENT_ACK_TIMEOUT=m["ack"], TG_CONNECT_TIMEOUT=m["connect"], TG_READ_TIMEOUT=m["read"],
+               USER_MAX_TCP_CONNS={k:m["max_tcp"] for k in users} if m["max_tcp"] else {},
+               CLIENT_IPS_LEN=0, METRICS_PORT=xray_api_port(ib),METRICS_LISTEN_ADDR_IPV4="127.0.0.1",
+               METRICS_LISTEN_ADDR_IPV6=None,METRICS_EXPORT_LINKS=False)
+    # Only literal assignments with fixed names. No user code or string interpolation into a shell.
+    return "".join("%s = %r\n" % (key,value) for key,value in cfg.items())
+
+
+MT_SERVICE = """[Unit]
+Description=SepiPanel Telegram MTProto %i
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=proxy.py:/opt/sepipanel-mt/config/%i.py
+ExecStart=/usr/bin/python3 -IB /opt/sepipanel-mt/mtprotoproxy.py %d/proxy.py
+Restart=on-failure
+RestartSec=8
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65536
+UMask=0077
+StandardOutput=null
+StandardError=null
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _mt_write(path,content,mode=0o600):
+    if _read(path)==content:
+        os.chmod(path, mode)
+        return False
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as tmp:
+        staged = os.path.join(tmp,"file")
+        write_file(staged,content,mode,backup=False)
+        os.replace(staged,path)
+    return True
+
+
+def mt_prepare():
+    binary = os.path.join(MT_DIR,"mtprotoproxy.py")
+    os.makedirs(MT_DIR,mode=0o755,exist_ok=True)
+    os.chmod(MT_DIR,0o755)
+    ver = run(["systemctl","--version"],timeout=5)[1].split()
+    if len(ver)<2 or not ver[1].isdigit() or int(ver[1])<247:
+        raise Err("سرویس MTProto به systemd نسخهٔ ۲۴۷ یا جدیدتر نیاز دارد")
+    os.makedirs(os.path.join(MT_DIR,"config"),mode=0o700,exist_ok=True)
+    if run(["/usr/bin/python3","-I","-c","import cryptography"],timeout=8)[0]:
+        raise Err("بستهٔ python3-cryptography را نصب و دوباره تلاش کنید")
+    if hashlib.sha256((_read(binary) or "").encode()).hexdigest()!=MT_SHA:
+        url = "https://raw.githubusercontent.com/alexbers/mtprotoproxy/"+MT_REF+"/mtprotoproxy.py"
+        try:
+            with urllib.request.urlopen(url,timeout=18) as src:
+                data = src.read(1048577)
+            if hashlib.sha256(data).hexdigest()!=MT_SHA:
+                raise Err("اثر انگشت هستهٔ MTProto با نسخهٔ مورد انتظار مطابقت ندارد")
+            _mt_write(binary,data.decode(),0o644)
+        except (OSError,ValueError,http.client.HTTPException):
+            raise Err("دانلود هستهٔ MTProto از GitHub انجام نشد. دسترسی سرور را بررسی کنید")
+    changed = _mt_write(MT_UNIT,MT_SERVICE,0o644)
+    if changed and run(["systemctl","daemon-reload"])[0]:
+        os.unlink(MT_UNIT)
+        raise Err("بارگذاری سرویس MTProto ناموفق بود")
+
+
+def mt_metrics(ib):
+    # The upstream exporter sends one HTTP response immediately on connect.
+    with socket.create_connection(("127.0.0.1",xray_api_port(ib)),timeout=1) as sock:
+        with http.client.HTTPResponse(sock) as res:
+            res.begin()
+            if res.status!=200 or res.length is None or not 0<res.length<=16777216:
+                raise ValueError("metrics unavailable")
+            body = res.read().decode()
+    if not re.search(r"^mtprotoproxy_uptime [0-9]",body,re.M):
+        raise ValueError("unknown exporter")
+    stats = {}
+    for key,user,value in re.findall(
+            r'^mtprotoproxy_user_(octets_from|octets_to|connects_curr)\{user="(u[0-9]+|shared)"\} ([0-9]{1,19})$',body,re.M):
+        stats.setdefault(user,{})[key]=int(value)
+    return stats
+
+
+def _mt_charge(ib, stats):
+    for name, stat in stats.items():
+        if name=="shared" or len(stat)!=3:
+            continue
+        cid = int(name[1:])
+        rx, tx = stat["octets_from"],stat["octets_to"]
+        if max(rx,tx,cid)>=2**63:
+            continue
+        with transaction():
+            row = q("SELECT * FROM client_inbound WHERE client_id=? AND inbound_id=?",(cid,ib["id"]),True)
+            if not row:
+                continue
+            up = rx-row["last_rx"] if rx>=row["last_rx"] else rx
+            down = tx-row["last_tx"] if tx>=row["last_tx"] else tx
+            if up+down>=2**63:
+                continue
+            stamp = now() if stat["connects_curr"] or up or down else row["last_hs"]
+            if not (up or down or stamp!=row["last_hs"]):
+                continue
+            x("UPDATE client_inbound SET last_rx=?,last_tx=?,last_hs=? WHERE client_id=? AND inbound_id=?",
+              (rx,tx,stamp,cid,ib["id"]))
+            if stamp:
+                x("UPDATE clients SET last_seen=MAX(COALESCE(last_seen,0),?) WHERE id=?",(stamp,cid))
+            _charge_traffic(cid,up,down)
+
+
+def mt_snapshot(ib):
+    try:
+        stats = mt_metrics(ib)
+    except (OSError,ValueError,http.client.HTTPException):
+        return None
+    _mt_charge(ib,stats)
+    return stats
+
+
+def collect_mt_stats():
+    for ib in q("SELECT * FROM inbounds WHERE proto='mtproto' AND enabled=1"):
+        if not APPLY_LOCK.acquire(False):
+            return
+        try:
+            if mt_snapshot(ib) is None:
+                event("inbound",ib["id"],"config","warn")
+        finally:
+            APPLY_LOCK.release()
+
+
+def mt_fw(ib, add):
+    if not ib["auto_rules"]:
+        return True
+    m = mt_of(ib)
+    if ipaddress.ip_address(m["listen"]).is_loopback:
+        return True
+    ok = True
+    for tool in (("iptables","ip6tables") if m["dual"] else ("ip6tables" if ":" in m["listen"] else "iptables",)):
+        rule = ["INPUT","-p","tcp","--dport",str(ib["port"])]
+        if m["listen"] not in ("0.0.0.0","::"):
+            rule.extend(["-d",m["listen"]])
+        rule.extend(["-m","comment","--comment","sepipanel-mt-%d"%ib["id"],"-j","ACCEPT"])
+        exists = run([tool,"-C"]+rule,timeout=5)[0]==0
+        if exists!=add and run([tool,"-I" if add else "-D"]+rule,timeout=5)[0]:
+            ok = False
+    return ok
+
+
+def mt_teardown(ib):
+    if mt_up(ib):
+        mt_snapshot(ib)
+    rc = run(["systemctl","disable","--now",mt_unit(ib)],timeout=32)[0]
+    if rc and (os.path.exists(mt_path(ib)) or mt_up(ib)):
+        return "توقف سرویس MTProto تأیید نشد"
+    if not mt_fw(ib,False):
+        return "حذف قانون فایروال MTProto ناموفق بود"
+    try:
+        os.unlink(mt_path(ib))
+    except FileNotFoundError:
+        pass
+    return ""
+
+
+def apply_mt(ib,restart=False):
+    if not ib["enabled"]:
+        return mt_teardown(ib)
+    unit, path = mt_unit(ib),mt_path(ib)
+    try:
+        cfg = mt_config(ib)
+        up = mt_up(ib)
+        if up and not restart and _read(path)==cfg:
+            return ""
+        if up:
+            mt_snapshot(ib)
+        # Do not leave a running copy with stale credentials if an update fails.
+        try:
+            mt_prepare()
+            _mt_write(path,cfg)
+        except (Err,OSError):
+            if _read(path)!=cfg and (up or os.path.exists(path)):
+                mt_teardown(ib)
+            raise
+        if run(["systemctl","enable",unit],timeout=15)[0]:
+            if up:
+                run(["systemctl","stop",unit],timeout=30)
+            raise Err("فعال‌سازی سرویس MTProto ناموفق بود. نسخهٔ systemd و فایل سرویس را بررسی کنید")
+        if run(["systemctl","restart",unit],timeout=35)[0]:
+            run(["systemctl","stop",unit],timeout=30)
+            raise Err("راه‌اندازی MTProto ناموفق بود")
+        x("UPDATE client_inbound SET last_rx=0,last_tx=0 WHERE inbound_id=?",(ib["id"],))
+        # Upstream IP discovery can take four five-second timeouts before binding.
+        end = time.monotonic()+26
+        while time.monotonic()<end:
+            if not mt_up(ib):
+                break
+            try:
+                mt_metrics(ib)
+                if not mt_fw(ib,True):
+                    raise Err("MTProto اجرا شد اما تنظیم فایروال ناموفق بود")
+                return ""
+            except (OSError,ValueError,http.client.HTTPException):
+                time.sleep(.4)
+        raise Err("سرویس MTProto آماده نشد. پورت، آدرس، دسترسی اینترنت و نسخهٔ systemd را بررسی کنید")
+    except Err as e:
+        return str(e)
+    except OSError:
+        return "نوشتن فایل‌های سرویس MTProto ناموفق بود"
+
+
+def mt_status(ib):
+    try:
+        stats = mt_metrics(ib) if ib["enabled"] else None
+    except (OSError,ValueError,http.client.HTTPException):
+        stats = None
+    return dict(ready=stats is not None,users=len(stats or {}),
+                connections=sum(r.get("connects_curr",0) for r in (stats or {}).values()),
+                sent=sum(r.get("octets_to",0) for r in (stats or {}).values()),
+                received=sum(r.get("octets_from",0) for r in (stats or {}).values()))
+
+
+
 def parse_inbound(d, cur=None):
     if any(k in d and not isinstance(d[k], dict) for k in ("xcfg", "ovpn", "obf")):
         raise Err("ساختار تنظیمات اینباند نامعتبر است")
@@ -706,12 +1093,14 @@ def parse_inbound(d, cur=None):
     o["node_id"] = nid
     _reserve_existing()
     if "tcp" in ib_nets(o) and o["port"] in _api_ports(nid):
-        raise Err("پورت انتخابی برای ارتباط داخلی Xray رزرو شده است")
+        raise Err("پورت انتخابی برای ارتباط داخلی Xray یا MTProto رزرو شده است")
     return o
 
 
 def _parse_inbound_core(d, cur=None):
     proto = cur["proto"] if cur else str(d.get("proto") or "wg")
+    if proto=="mtproto":
+        return parse_mt(d,cur)
     if proto not in ("wg", "l2tp", "ovpn", "vless", "ss", "trojan"):
         raise Err("پروتکل نامعتبر است")
     if proto == "vless":
@@ -936,6 +1325,8 @@ def l2tp_info(c, ci, ib):
 
 
 def build_conf(c, ci, ib):
+    if is_mt(ib):
+        return mt_links(ib,ci["vuuid"])["link"]+"\n"
     if is_vless(ib):
         return vless_link(c, ci, ib) + "\n"
     if is_ovpn(ib):
@@ -989,6 +1380,8 @@ def link_remark(c, ci, ib):
 
 
 def build_uri(c, ci, ib):
+    if is_mt(ib):
+        return mt_links(ib,ci["vuuid"])["uri"]
     if is_vless(ib):
         return vless_link(c, ci, ib)
     addr, dns, mtu, ka, allowed = link_params(ci, ib)
@@ -1169,15 +1562,15 @@ def _api_ports(nid):
 
 
 def xray_api_port(ib):
-    # Keep reservations stable even when another inbound is added or removed.
+    # Shared internal port registry for Xray API and local MTProto metrics.
     iid = int(ib["id"])
     with LOCK:
         row = q("SELECT port FROM xray_ports WHERE inbound_id=?", (iid,), True)
         if row:
             return row[0]
         current = q("SELECT * FROM inbounds WHERE id=?", (iid,), True)
-        if not current or not is_vless(current):
-            raise Err("اینباند Xray موجود نیست")
+        if not current or not (is_vless(current) or is_mt(current)):
+            raise Err("اینباند مورد نظر برای رزرو پورت وجود ندارد")
         nid = ib_node(current)
         used = _api_ports(nid)
         used.update(r[0] for r in q("SELECT port FROM inbounds WHERE COALESCE(node_id,0)=?", (nid,)))
@@ -1186,7 +1579,7 @@ def xray_api_port(ib):
             for tor in q("SELECT port FROM tor_locs"):
                 used.update((tor[0], tor[0]+1))
         old = 0
-        if not nid:
+        if not nid and not is_mt(current):
             try:
                 old = int(json.loads(_read(xray_path(current)) or "{}")["inbounds"][0]["port"])
             except (ValueError, IndexError, TypeError, KeyError):
@@ -1195,19 +1588,20 @@ def xray_api_port(ib):
         legacy = {r[0] for r in q("SELECT port FROM inbounds")}
         while seed in legacy and seed <= 65535:
             seed += 1000
-        for port in (old, seed):
-            if 1024 <= port <= 65535 and port not in used:
-                break
-        else:
-            port = next((p for p in range(31000, 65536) if p not in used), None)
+        def available(p):
+            return (1024 <= p <= 65535 and p not in used and
+                    (not is_mt(current) or port_free(p)))
+        port = next((p for p in (old,seed) if available(p)),None)
         if port is None:
-            raise Err("پورت داخلی آزاد برای Xray پیدا نشد")
+            port = next((p for p in range(31000,65536) if available(p)), None)
+        if port is None:
+            raise Err("پورت داخلی آزاد پیدا نشد")
         x("INSERT INTO xray_ports(inbound_id,node_id,port) VALUES(?,?,?)", (iid,nid,port))
         return port
 
 
 def _reserve_existing():
-    for row in q("SELECT id FROM inbounds WHERE proto IN ('vless','ss','trojan') AND id NOT IN "
+    for row in q("SELECT id FROM inbounds WHERE proto IN ('vless','ss','trojan','mtproto') AND id NOT IN "
                  "(SELECT inbound_id FROM xray_ports) ORDER BY id"):
         xray_api_port(row)
 
@@ -1225,6 +1619,8 @@ def xray_nets(ib):
 
 
 def ib_nets(r):
+    if is_mt(r):
+        return {"tcp"}
     if r["proto"] in ("wg", "l2tp"):
         return {"udp"}
     if r["proto"] == "ovpn":
@@ -2488,11 +2884,16 @@ def _account_traffic(cid, up, down):
     if (not up and not down) or min(up, down) < 0 or up + down >= 2**63:
         return
     with transaction():
-        x("UPDATE clients SET up_bytes=up_bytes+?, down_bytes=down_bytes+? WHERE id=?", (up, down, cid))
-        x("UPDATE admins SET used_bytes=used_bytes+? WHERE id=(SELECT owner_id FROM clients WHERE id=?)",
-          (up + down, cid))
-        x("UPDATE api_keys SET used_bytes=used_bytes+? WHERE id=(SELECT key_id FROM clients WHERE id=?)",
-          (up + down, cid))
+        _charge_traffic(cid,up,down)
+
+
+def _charge_traffic(cid,up,down):
+    """Caller holds the write transaction, including any per-session counters."""
+    x("UPDATE clients SET up_bytes=up_bytes+?, down_bytes=down_bytes+? WHERE id=?", (up, down, cid))
+    x("UPDATE admins SET used_bytes=used_bytes+? WHERE id=(SELECT owner_id FROM clients WHERE id=?)",
+      (up + down, cid))
+    x("UPDATE api_keys SET used_bytes=used_bytes+? WHERE id=(SELECT key_id FROM clients WHERE id=?)",
+      (up + down, cid))
 
 
 def _vless_ingest(ib, out):
@@ -3163,6 +3564,8 @@ def collect_l2tp_stats():
 
 # ------------------------------ اعمال روی سیستم ------------------------------
 def iface_up(ib):
+    if is_mt(ib):
+        return mt_up(ib)
     if is_l2tp(ib):
         return l2tp_up()
     if is_ovpn(ib):
@@ -3173,6 +3576,8 @@ def iface_up(ib):
 
 
 def teardown(ib):
+    if is_mt(ib):
+        return mt_teardown(ib)
     if is_l2tp(ib):
         return l2tp_teardown(ib)
     if is_ovpn(ib):
@@ -3221,6 +3626,8 @@ def _apply_inbound(iid, restart=False):
         if not ib:
             return ""
         name = ib["name"]
+        if is_mt(ib):
+            return apply_mt(ib,restart)
         if is_l2tp(ib):
             return apply_l2tp(ib, restart)
         if is_ovpn(ib):
@@ -3275,6 +3682,14 @@ def apply_many(ids, restart=False):
 def sync_inbound_clients(iid):
     ib = q("SELECT * FROM inbounds WHERE id=?", (iid,), True)
     rows = q("SELECT * FROM client_inbound WHERE inbound_id=?", (iid,))
+    if is_mt(ib):
+        if mt_shared(ib) and rows:
+            raise Err("برای اتصال کاربر، اینباند MTProto اختصاصی بسازید")
+        for r in rows:
+            if not r["vuuid"]:
+                x("UPDATE client_inbound SET vuuid=? WHERE client_id=? AND inbound_id=?",
+                  (secrets.token_hex(16),r["client_id"],iid))
+        return ""
     srv4 = str(ipaddress.ip_interface(ib["address4"]).ip)
     if is_l2tp(ib):
         for r in rows:
@@ -3330,7 +3745,9 @@ def norm_link(L):
 
 
 def add_or_update_link(cid, ib, L, sync=True):
-    if is_l2tp(ib) or is_ovpn(ib) or is_vless(ib):      # L2TP/OpenVPN/VLESS: تنظیم جدا ندارد؛ فقط یوزر/گواهی/UUID ساخته می‌شود
+    if mt_shared(ib):
+        raise Err("پروکسی عمومی به کلاینت وصل نمی‌شود. حالت اختصاصی را انتخاب کنید")
+    if is_mt(ib) or is_l2tp(ib) or is_ovpn(ib) or is_vless(ib):      # L2TP/OpenVPN/VLESS: تنظیم جدا ندارد؛ فقط یوزر/گواهی/UUID ساخته می‌شود
         if not q("SELECT 1 FROM client_inbound WHERE client_id=? AND inbound_id=?", (cid, ib["id"]), True):
             x("INSERT INTO client_inbound(client_id,inbound_id,ip4,keepalive) VALUES(?,?,'',-1)", (cid, ib["id"]))
         if sync:
@@ -3444,13 +3861,13 @@ def save_links(cid, links, staged, sync=True):
 def collect_stats():
     changed = set()
     ibs = q("SELECT * FROM inbounds WHERE enabled=1")
-    for collect in (collect_l2tp_stats, collect_ovpn_stats, collect_vless_stats):
+    for collect in (collect_l2tp_stats, collect_ovpn_stats, collect_vless_stats, collect_mt_stats):
         try:
             collect()
         except Exception:
             log.exception("traffic source %s failed", getattr(collect, "__name__", "unknown"))
     for ib in ibs:
-        if is_l2tp(ib) or is_ovpn(ib) or is_vless(ib):
+        if is_mt(ib) or is_l2tp(ib) or is_ovpn(ib) or is_vless(ib):
             continue
         rc, out, _ = run([tools(ib)[0], "show", ib["name"], "dump"], timeout=10)
         if rc != 0:
@@ -3807,6 +4224,22 @@ def stats_loop():
 
 
 def reconcile():
+    # A database restore can remove an inbound while its old unit is still enabled.
+    folder = os.path.join(MT_DIR,"config")
+    if os.path.isdir(folder):
+        with APPLY_LOCK:
+            for filename in os.listdir(folder):
+                if not re.fullmatch(r"[1-9][0-9]{0,17}\.py",filename):
+                    continue
+                iid = int(filename[:-3])
+                if not q("SELECT id FROM inbounds WHERE id=? AND proto='mtproto'",(iid,),True):
+                    if run(["systemctl","disable","--now",mt_unit({"id":iid})],timeout=32)[0]:
+                        event("inbound",iid,"sync","error",True)
+                    else:
+                        try:
+                            os.unlink(os.path.join(folder,filename))
+                        except OSError:
+                            event("inbound",iid,"sync","warn")
     for ib in q("SELECT id FROM inbounds WHERE COALESCE(node_id,0)=0"):
         try:
             w = apply_inbound(ib["id"])
@@ -3980,6 +4413,8 @@ def body():
 
 def ser_inbound(r, ups):
     d = {k: r[k] for k in r.keys() if k not in ("private_key", "pki")}
+    if is_mt(r):
+        d["mt"] = mt_of(r)
     d["ovpn"] = ovpn_of(r) if is_ovpn(r) else {}
     d["xcfg"] = xcfg_of(r) if is_vless(r) else {}
     d["net"] = "+".join(xray_nets(r)) if is_vless(r) else ""
@@ -4037,6 +4472,14 @@ def ser_client(c, links=None, inbounds=None, base=None):
                        proto=l["ib_proto"] or "wg", l2tp_user=l["l2tp_user"], l2tp_pass=l["l2tp_pass"],
                        vuuid=l["vuuid"]) for l in links]
     for L_ in d["links"]:
+        if L_["proto"]=="mtproto":
+            ib = inbounds.get(L_["inbound_id"])
+            secret = L_.pop("vuuid","")
+            if ib and ib["enabled"] and d["state"]=="active":
+                try:
+                    L_["mt"] = mt_links(ib, secret)
+                except (Err,ValueError,TypeError):
+                    pass
         if L_["proto"] in ("vless", "ss", "trojan") and L_["vuuid"]:
             try:
                 L_["vlink"] = vless_link(c, L_, inbounds[L_["inbound_id"]])
@@ -4314,7 +4757,7 @@ def panel_save():
     port = num(d.get("port"), PANEL_PORT, 1, 65535, "پورت پنل")
     _reserve_existing()
     if port != RUN["port"] and port in _api_ports(0):
-        raise Err("پورت برای ارتباط داخلی Xray رزرو شده است")
+        raise Err("پورت برای ارتباط داخلی Xray یا MTProto رزرو شده است")
     if port != RUN["port"] and any("tcp" in ib_nets(r) for r in
                                   q("SELECT * FROM inbounds WHERE port=? AND COALESCE(node_id,0)=0", (port,))):
         raise Err("پورت برای یک اینباند TCP رزرو شده است")
@@ -6423,7 +6866,10 @@ def _check_inbound(ib):
             f"systemctl is-active --quiet {unit} && {cmd} run -test -c {path} >/dev/null 2>&1",timeout=22))
         return [("سرویس و فایل Xray روی نود",rc==0)]
     checks = [("وضعیت سرویس",iface_up(ib))]
-    if is_vless(ib):
+    if is_mt(ib):
+        checks.append(("برابری تنظیمات با فایل نصب‌شده",_read(mt_path(ib))==mt_config(ib)))
+        checks.append(("پاسخ آمار محلی MTProto",mt_status(ib)["ready"]))
+    elif is_vless(ib):
         binary = xray_bin()
         checks.append(("اعتبار فایل فعال Xray", bool(binary and run([binary,"run","-test","-c",xray_path(ib)],timeout=20)[0]==0)))
     elif is_ovpn(ib):
@@ -6435,7 +6881,7 @@ def _check_inbound(ib):
         checks.append(("اعتبار فایل رابط", run([tools(ib)[1],"strip",conf_path(ib)], timeout=10)[0]==0))
         rc, out, _ = run([tools(ib)[0],"show",ib["name"],"listen-port"],timeout=6)
         checks.append(("پورت رابط",rc==0 and out.strip()==str(ib["port"])))
-    if is_vless(ib) or is_ovpn(ib) or is_l2tp(ib):
+    if is_mt(ib) or is_vless(ib) or is_ovpn(ib) or is_l2tp(ib):
         for net in sorted(ib_nets(ib)):
             rc, out, _ = run(["ss", "-Hln"+("t" if net=="tcp" else "u"),"sport","=",":"+str(ib["port"])],timeout=5)
             checks.append((f"پورت {net.upper()} روی سرور",bool(out.strip()) if rc==0 else None))
@@ -6487,6 +6933,14 @@ def _can_repair(key, t):
     return True
 
 
+def _monitor_ready(ib):
+    if not iface_up(ib):
+        return False
+    if not is_mt(ib):
+        return True
+    return mt_status(ib)["ready"] and _read(mt_path(ib))==mt_config(ib)
+
+
 def monitor_cycle():
     global MONITOR_SEEN
     MONITOR_SEEN = now()
@@ -6501,12 +6955,12 @@ def monitor_cycle():
             if not st.get("ok") or now()-st.get("ts",0)>=120:
                 continue
         try:
-            down = _incident("inbound",iid,iface_up(ib))
+            down = _incident("inbound",iid,_monitor_ready(ib))
             if down<2 or setting("auto_repair","1")!="1" or not APPLY_LOCK.acquire(False):
                 continue
             try:
                 current = q("SELECT * FROM inbounds WHERE id=?", (iid,), True)
-                if current!=ib or not current["enabled"] or iface_up(current):
+                if current!=ib or not current["enabled"] or _monitor_ready(current):
                     continue
                 if not _can_repair(("inbound",iid), time.monotonic()):
                     continue
@@ -6605,6 +7059,9 @@ def _read_up_ifaces():
     l = q("SELECT name FROM inbounds WHERE proto='l2tp' AND enabled=1")
     if l and l2tp_up():
         ups |= {r["name"] for r in l}
+    for r in q("SELECT * FROM inbounds WHERE proto='mtproto' AND enabled=1"):
+        if mt_up(r):
+            ups.add(r["name"])
     for r in q("SELECT * FROM inbounds WHERE proto='ovpn' AND enabled=1"):
         if ovpn_up(r):
             ups.add(r["name"])
@@ -6651,7 +7108,7 @@ def state_admin():
     ibs = [dict(id=r["id"], name=r["name"], remark=r["remark"], address4=r["address4"], awg=is_awg(r), enabled=1,
                 up=r["name"] in ups, exclude_sub=r["exclude_sub"], proto=r["proto"] or "wg", psk=r["psk"] if is_l2tp(r) else "",
                 endpoint=r["endpoint"])
-           for r in q("SELECT * FROM inbounds WHERE enabled=1 ORDER BY id")]
+           for r in q("SELECT * FROM inbounds WHERE enabled=1 ORDER BY id") if not mt_shared(r)]
     return jsonify(role="admin", inbounds=ibs, me=ser_admin(a), settings={}, admins=[],
                    clients=serialize_clients(q("SELECT * FROM clients WHERE owner_id=? ORDER BY id DESC", (g.aid,))),
                    panel=dict(user=a["username"]), server=dict(qr=bool(qrcode), now=now(), base=base_url()))
@@ -6911,7 +7368,7 @@ def inbound_create():
         with transaction():
             iid = x(f"INSERT INTO inbounds({','.join(IB_COLS)},enabled,created) VALUES({','.join('?' * len(IB_COLS))},1,?)",
                     [o[c] for c in IB_COLS] + [now()])
-            if is_vless(o):
+            if is_vless(o) or is_mt(o):
                 xray_api_port({"id":iid})
     return jsonify(ok=True, id=iid, warn=apply_inbound(iid))
 
@@ -6993,7 +7450,7 @@ def inbound_delete(iid):
     cur = q("SELECT * FROM inbounds WHERE id=?", (iid,), True) or abort(404)
     with APPLY_LOCK:
         if teardown(cur):
-            raise Err("توقف اینباند روی نود تأیید نشد. حذف انجام نشد")
+            raise Err("توقف سرویس اینباند تأیید نشد. حذف انجام نشد")
         x("DELETE FROM inbounds WHERE id=?", (iid,))
     _invalidate_probe()
     tor_gc_safe()
@@ -7035,7 +7492,20 @@ def inbound_restart(iid):
 @auth
 def inbound_conf(iid):
     ib = q("SELECT * FROM inbounds WHERE id=?", (iid,), True) or abort(404)
+    if is_mt(ib):
+        return jsonify(conf=mt_config(ib,mask=True))
     return jsonify(conf=l2tp_summary(ib) if is_l2tp(ib) else ovpn_server_conf(ib, mask=True) if is_ovpn(ib) else xray_summary(ib) if is_vless(ib) else server_conf(ib, mask=True))
+
+
+@app.get("/api/inbounds/<int:iid>/telegram")
+@auth
+def telegram_proxy(iid):
+    ib = q("SELECT * FROM inbounds WHERE id=? AND proto='mtproto'",(iid,),True) or abort(404)
+    result = mt_status(ib)
+    if ib["enabled"] and mt_shared(ib):
+        info = mt_links(ib,ib["private_key"])
+        result.update(info,qr=qr_data_uri(info["link"]))
+    return jsonify(result)
 
 
 def create_clients(d):
@@ -7171,6 +7641,23 @@ def client_reset_token(cid):
     return jsonify(ok=True)
 
 
+@app.post("/api/clients/<int:cid>/telegram/<int:iid>/rotate")
+@_guard(False,allow_key=False)
+def rotate_mt_key(cid,iid):
+    with APPLY_LOCK:
+        with transaction():
+            owned(cid)
+            require_active_admin()
+            ib=q("SELECT * FROM inbounds WHERE id=? AND proto='mtproto'",(iid,),True)
+            if not ib or mt_shared(ib):
+                abort(404)
+            if not q("SELECT 1 FROM client_inbound WHERE client_id=? AND inbound_id=?",(cid,iid),True):
+                abort(404)
+            x("UPDATE client_inbound SET vuuid=?,last_hs=0 WHERE client_id=? AND inbound_id=?",
+              (secrets.token_hex(16),cid,iid))
+        return jsonify(ok=True,warn=apply_many([iid]))
+
+
 @app.post("/api/clients/<int:cid>/regen-keys")
 @auth_any
 def client_regen(cid):
@@ -7188,12 +7675,13 @@ def client_regen(cid):
                 _store_cert(cid, ib, staged[iid].pop() if staged.get(iid) else None)
             elif is_l2tp(ib):
                 x("UPDATE client_inbound SET l2tp_pass=? WHERE client_id=? AND inbound_id=?", (rand_secret(12), cid, iid))
-            elif is_vless(ib):
+            elif is_vless(ib) or is_mt(ib):
                 x("UPDATE client_inbound SET vuuid='' WHERE client_id=? AND inbound_id=?", (cid, iid))
                 sync_inbound_clients(iid)
             elif ib["use_psk"]:
                 x("UPDATE client_inbound SET psk=? WHERE client_id=? AND inbound_id=?", (gen_psk(), cid, iid))
-        x("UPDATE client_inbound SET last_rx=0, last_tx=0 WHERE client_id=?", (cid,))
+        x("""UPDATE client_inbound SET last_rx=0,last_tx=0 WHERE client_id=? AND inbound_id
+             NOT IN (SELECT id FROM inbounds WHERE proto='mtproto')""", (cid,))
     return jsonify(ok=True, warn=apply_many(client_inbounds(cid)))
 
 
@@ -7222,7 +7710,7 @@ def v1_inbounds():
     ups = up_ifaces()
     return jsonify(inbounds=[dict(id=r["id"], name=r["name"], remark=r["remark"], proto=r["proto"] or "wg", port=r["port"],
                                   node_id=ib_node(r), up=(r["name"] in ups) if not ib_node(r) else node_up(r))
-                             for r in q("SELECT * FROM inbounds WHERE enabled=1 ORDER BY id")])
+                             for r in q("SELECT * FROM inbounds WHERE enabled=1 ORDER BY id") if not mt_shared(r)])
 
 
 @app.get("/api/v1/clients")
@@ -7749,6 +8237,9 @@ def _skip_sub(iid):
 def _validate_sub_link(c, ci, ib):
     if not ib:
         raise ValueError
+    if is_mt(ib):
+        mt_links(ib,ci["vuuid"])
+        return
     fields = ("xcfg","pki") if is_vless(ib) else ("ovpn","pki") if is_ovpn(ib) else ("obf",)
     for field in fields:
         if ib[field] and not isinstance(json.loads(ib[field]),dict):
@@ -8225,27 +8716,40 @@ def sub_page(c, items, base):
         h.append("<section class='card off'><b>برای تمدید یا فعال‌سازی با پشتیبانی در ارتباط باشید.</b>"
                  + (f"<p>تلگرام: <span dir='ltr'>@{E(tg)}</span></p>" if tg else "") + "</section>")
     else:
-        # --- لینک ساب ---
-        qs = qr_data_uri(sub)
-        nm = quote(f"{title}-{c['name']}")
-        apps = "".join(
-            f"<a class='app' href='{E(a[3].format(u=sub, q=quote(sub, safe=''), n=nm))}'><i style='background:linear-gradient(135deg,{a[2]})'>{a[1]}</i>{a[0]}</a>"
-            for a in _APPS)
-        h.append(f"<section class='card'><div class='ct'>{_ic('link')}<span>اتصال به سرویس</span></div>"
-                 f"<div class='lk'><div class='box' id='sl'>{E(sub)}</div>"
-                 f"<button class='btn p' onclick=\"cp('sl')\">{_ic('copy')}کپی</button>"
-                 + (f"<button class='btn sq' onclick=\"qt('qs')\" aria-label='QR'>{_ic('qr')}</button>" if qs else "")
-                 + "</div>"
-                 + (f"<div class='qrb' id='qs'><img src='{qs}' alt='QR'><small>با اپ کلاینت اسکن کنید تا اشتراک اضافه شود</small></div>" if qs else "")
-                 + f"<div class='apps'>{apps}</div>"
-                 f"<a class='btn p big' href='{E(_APPS[0][3].format(u=sub, q=quote(sub, safe=''), n=nm))}'>"
-                 f"<span style='display:flex;gap:8px;align-items:center'>{_ic('plus')}افزودن به کلاینت</span>{_ic('arrow')}</a>"
-                 "<div class='warnb' style='margin-top:12px'>این لینک را برای دیگران ارسال نکنید؛ با آن می‌توان از اشتراک شما استفاده کرد.</div></section>")
+        if not items or any(not is_mt(ib) for ci,ib in items):
+            # --- لینک ساب ---
+            qs = qr_data_uri(sub)
+            nm = quote(f"{title}-{c['name']}")
+            apps = "".join(
+                f"<a class='app' href='{E(a[3].format(u=sub, q=quote(sub, safe=''), n=nm))}'><i style='background:linear-gradient(135deg,{a[2]})'>{a[1]}</i>{a[0]}</a>"
+                for a in _APPS)
+            h.append(f"<section class='card'><div class='ct'>{_ic('link')}<span>اتصال به سرویس</span></div>"
+                     f"<div class='lk'><div class='box' id='sl'>{E(sub)}</div>"
+                     f"<button class='btn p' onclick=\"cp('sl')\">{_ic('copy')}کپی</button>"
+                     + (f"<button class='btn sq' onclick=\"qt('qs')\" aria-label='QR'>{_ic('qr')}</button>" if qs else "")
+                     + "</div>"
+                     + (f"<div class='qrb' id='qs'><img src='{qs}' alt='QR'><small>با اپ کلاینت اسکن کنید تا اشتراک اضافه شود</small></div>" if qs else "")
+                     + f"<div class='apps'>{apps}</div>"
+                     f"<a class='btn p big' href='{E(_APPS[0][3].format(u=sub, q=quote(sub, safe=''), n=nm))}'>"
+                     f"<span style='display:flex;gap:8px;align-items:center'>{_ic('plus')}افزودن به کلاینت</span>{_ic('arrow')}</a>"
+                     "<div class='warnb' style='margin-top:12px'>این لینک را برای دیگران ارسال نکنید؛ با آن می‌توان از اشتراک شما استفاده کرد.</div></section>")
         # --- کانفیگ‌ها ---
         for i, (ci, ib) in enumerate(items):
             checkpoint = len(h)
             try:
                 _validate_sub_link(c, ci, ib)
+                if is_mt(ib):
+                    info = mt_links(ib,ci["vuuid"])
+                    qr = qr_data_uri(info["link"])
+                    h.append(f"<section class='card'><div class='ibh'><h3>{E(ib['remark'] or ib['name'])}</h3><span class='tg2'>Telegram · MTProto</span></div>"
+                             f"<div class='inf2'>{cell(f'mh{i}','Server',info['server'])}{cell(f'mp{i}','Port',str(info['port']))}</div>"
+                             f"<div class='acts'><a class='btn p' rel='noreferrer' href='{E(info['uri'])}'>اتصال در تلگرام</a>"
+                             f"<a class='btn' rel='noreferrer' href='{E(info['link'])}'>لینک وب</a>"
+                             f"<button class='btn' onclick=\"cp('mt{i}')\">کپی لینک</button>"
+                             + (f"<button class='btn' onclick=\"qt('q{i}')\">QR</button>" if qr else "")+"</div>"
+                             + (f"<div class='qrb' id='q{i}'><img src='{qr}' alt='Telegram QR'></div>" if qr else "")
+                             + f"<details><summary>لینک MTProto</summary><pre id='mt{i}'>{E(info['link'])}</pre></details></section>")
+                    continue
                 if is_ss(ib):
                     xo = xcfg_of(ib)
                     lk = ss_link(c, ci, ib)
@@ -8381,7 +8885,11 @@ def sub(token):
                         uri=None if is_awg(ib) or is_l2tp(ib) or is_ovpn(ib) else build_uri(c, ci, ib),
                         l2tp=l2tp_info(c, ci, ib) if is_l2tp(ib) else None, conf=build_conf(c, ci, ib))
         return Response(json.dumps(_sub_values(c, items, entry), ensure_ascii=False), mimetype="application/json", headers=hdr)
-    selected = [(ci, ib) for ci, ib in items if not is_awg(ib) and not is_l2tp(ib) and not is_ovpn(ib) and not is_custom_sub(ib)]
+    telegram = [(ci,ib) for ci,ib in items if is_mt(ib)]
+    if fmt=="telegram" or (telegram and len(telegram)==len(items)):
+        urls = _sub_values(c,telegram,lambda ci,ib:mt_links(ib,ci["vuuid"])["link"])
+        return Response("\n".join(urls),mimetype="text/plain",headers=hdr)
+    selected = [(ci, ib) for ci, ib in items if not is_mt(ib) and not is_awg(ib) and not is_l2tp(ib) and not is_ovpn(ib) and not is_custom_sub(ib)]
     uris = "\n".join(_sub_values(c, selected, lambda ci, ib: build_uri(c, ci, ib)))
     if fmt == "raw":
         return Response(uris, mimetype="text/plain; charset=utf-8", headers=hdr)
@@ -8422,7 +8930,7 @@ def sub_one(token, iid):
 @app.get("/sub/<token>/<int:iid>.ovpn")
 def sub_conf(token, iid):
     c, ci, ib = sub_one(token, iid)
-    fn = re.sub(r"[^A-Za-z0-9_.\-]", "_", f"{ib['name']}-{c['id']}") + (".ovpn" if is_ovpn(ib) else ".txt" if is_vless(ib) else ".conf")
+    fn = re.sub(r"[^A-Za-z0-9_.\-]", "_", f"{ib['name']}-{c['id']}") + (".ovpn" if is_ovpn(ib) else ".txt" if is_vless(ib) or is_mt(ib) else ".conf")
     return Response(build_conf(c, ci, ib), mimetype="text/plain; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{fn}"', "Cache-Control": "no-store"})
 
@@ -8432,6 +8940,8 @@ def sub_qr(token, iid):
     c, ci, ib = sub_one(token, iid)
     if is_ovpn(ib):
         abort(404)      # فایل OpenVPN برای QR بزرگ است
+    if is_mt(ib):
+        return qr_svg(mt_links(ib,ci["vuuid"])["link"])
     return qr_svg(vless_link(c, ci, ib) if is_vless(ib) else build_conf(c, ci, ib))
 
 
@@ -9317,14 +9827,17 @@ function nodProg(m,job){const box=m.querySelector('#ndF');m.querySelector('#nd_s
   if(d.state=='run')setTimeout(loop,1500);else load()};loop()}
 /* ---------- اینباندها ---------- */
 function inbHTML(){return `<div class="bar2"><span></span><button class="p" onclick="newInb()">+ اینباند جدید</button></div>`+
- (S.inbounds.map(i=>`<article class="card ${i.up?'up':''}"><div class="row"><h3>${esc(i.name)}<small>${esc(i.remark)}</small>${i.awg?' <span class="tag">AmneziaWG</span>':''}${i.proto==='l2tp'?' <span class="tag">L2TP/IPsec</span>':''}${i.proto==='ovpn'?' <span class="tag">OpenVPN</span>':''}${i.proto==='vless'?' <span class="tag">VLESS</span>':''}${i.proto==='ss'?' <span class="tag">Shadowsocks</span>':''}${i.proto==='trojan'?' <span class="tag">Trojan</span>':''}${(i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')&&i.xcfg&&i.xcfg.custom_sub?' <span class="tag">ساب کاستوم</span>':''}${i.node_id?` <span class="tag">نود: ${esc(nodName(i.node_id))}</span>`:''}${i.exclude_sub?' <span class="tag">خارج از ساب</span>':''}${i.xcfg&&i.xcfg.exit?` <span class="tag">${esc(String(i.xcfg.exit).replace('tor:','Tor '))}</span>`:''}</h3>
+ (S.inbounds.map(i=>`<article class="card ${i.up?'up':''}"><div class="row"><h3>${esc(i.name)}<small>${esc(i.remark)}</small>${i.awg?' <span class="tag">AmneziaWG</span>':''}${i.proto==='mtproto'?' <span class="tag">Telegram · MTProto</span>':''}${i.proto==='l2tp'?' <span class="tag">L2TP/IPsec</span>':''}${i.proto==='ovpn'?' <span class="tag">OpenVPN</span>':''}${i.proto==='vless'?' <span class="tag">VLESS</span>':''}${i.proto==='ss'?' <span class="tag">Shadowsocks</span>':''}${i.proto==='trojan'?' <span class="tag">Trojan</span>':''}${(i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')&&i.xcfg&&i.xcfg.custom_sub?' <span class="tag">ساب کاستوم</span>':''}${i.node_id?` <span class="tag">نود: ${esc(nodName(i.node_id))}</span>`:''}${i.exclude_sub?' <span class="tag">خارج از ساب</span>':''}${i.xcfg&&i.xcfg.exit?` <span class="tag">${esc(String(i.xcfg.exit).replace('tor:','Tor '))}</span>`:''}</h3>
  <span class="b ${i.enabled?(i.up?'ok':'warn'):''}">${i.enabled?(S.probe_pending?'در حال بررسی':i.up?'بالا':'پایین (خطا؟)'):'غیرفعال'}</span></div>
- <div class="meta"><span>پورت: <b>${i.proto==='l2tp'?'500, 4500/udp':i.proto==='ovpn'?i.port+'/'+esc(i.ovpn.transport):(i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')?i.port+'/'+i.net:i.port+'/udp'}</b></span>${(i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')?'':`<span>IPv4: <b>${esc(i.address4)}</b></span>`}${i.address6?`<span>IPv6: <b>${esc(i.address6)}</b></span>`:''}
- <span>Endpoint: <b>${esc(i.endpoint||'(آدرس پنل)')}${i.endpoint_port?':'+i.endpoint_port:''}</b></span><span>DNS: <b>${esc(i.dns||'—')}</b></span>
+ <div class="meta"><span>پورت: <b>${i.proto==='mtproto'?i.port+'/tcp':i.proto==='l2tp'?'500, 4500/udp':i.proto==='ovpn'?i.port+'/'+esc(i.ovpn.transport):(i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')?i.port+'/'+i.net:i.port+'/udp'}</b></span>${(i.proto==='mtproto'||i.proto==='vless'||i.proto==='ss'||i.proto==='trojan')?'':`<span>IPv4: <b>${esc(i.address4)}</b></span>`}${i.address6?`<span>IPv6: <b>${esc(i.address6)}</b></span>`:''}
+ <span>Endpoint: <b>${esc(i.endpoint||'(آدرس پنل)')}${i.endpoint_port?':'+i.endpoint_port:''}</b></span>${i.proto==='mtproto'?`<span>حالت: <b>${esc(i.mt.mode.toUpperCase())}</b></span>
+ <span>${i.mt.access==='shared'?'لینک عمومی':'اختصاصی · '+fa(i.clients)+' کلاینت'}</span>
+ <span>اتصال TCP هر کلید: <b>${i.mt.max_tcp?fa(i.mt.max_tcp):'نامحدود'}</b></span>`:`<span>DNS: <b>${esc(i.dns||'—')}</b></span>
  <span>MTU: <b>${i.mtu||'پیش‌فرض'}</b></span><span>کلاینت: <b>${i.clients}</b></span>
- ${i.proto==='l2tp'?`<span style="cursor:pointer" onclick="copy('${esc(i.psk)}')">IPsec PSK: <b>${esc(i.psk)}</b></span>`:i.proto==='ovpn'?`<span>رمزنگاری: <b>${esc(i.ovpn.cipher)}</b></span>${i.ovpn.tlscrypt?'<span>tls-crypt</span>':''}`:i.proto==='ss'?`<span>${esc(i.xcfg.ss_method)}</span><span>${esc(i.xcfg.ss_network)}</span>`:(i.proto==='vless'||i.proto==='trojan')?`<span>${esc(i.xcfg.transport)} + <b>${esc(i.xcfg.security)}</b></span>${i.xcfg.flow?`<span>${esc(i.xcfg.flow)}</span>`:''}${i.xcfg.security==='reality'?`<span style="cursor:pointer" onclick="copy('${esc(i.xcfg.reality_pub)}')">Public Key: <b>${esc((i.xcfg.reality_pub||'').slice(0,12))}…</b></span><span>SNI: <b>${esc((i.xcfg.server_names||'').split(',')[0])}</b></span>`:''}`:`<span style="cursor:pointer" onclick="copy('${esc(i.public_key)}')">کلید عمومی: <b>${esc(i.public_key.slice(0,12))}…</b></span>`}</div>
+ ${i.proto==='l2tp'?`<span style="cursor:pointer" onclick="copy('${esc(i.psk)}')">IPsec PSK: <b>${esc(i.psk)}</b></span>`:i.proto==='ovpn'?`<span>رمزنگاری: <b>${esc(i.ovpn.cipher)}</b></span>${i.ovpn.tlscrypt?'<span>tls-crypt</span>':''}`:i.proto==='ss'?`<span>${esc(i.xcfg.ss_method)}</span><span>${esc(i.xcfg.ss_network)}</span>`:(i.proto==='vless'||i.proto==='trojan')?`<span>${esc(i.xcfg.transport)} + <b>${esc(i.xcfg.security)}</b></span>${i.xcfg.flow?`<span>${esc(i.xcfg.flow)}</span>`:''}${i.xcfg.security==='reality'?`<span style="cursor:pointer" onclick="copy('${esc(i.xcfg.reality_pub)}')">Public Key: <b>${esc((i.xcfg.reality_pub||'').slice(0,12))}…</b></span><span>SNI: <b>${esc((i.xcfg.server_names||'').split(',')[0])}</b></span>`:''}`:`<span style="cursor:pointer" onclick="copy('${esc(i.public_key)}')">کلید عمومی: <b>${esc(i.public_key.slice(0,12))}…</b></span>`}`}</div>
  <div class="acts"><button class="s" onclick="editInb(${i.id})">ویرایش</button>
  ${i.proto==='l2tp'?'':`<button class="s" onclick="cloneInb(${i.id})">ساخت مشابه</button>`}
+ ${i.enabled&&i.proto==='mtproto'?`<button class="p" onclick="mtDetails(${i.id})">${i.mt.access==='shared'?'لینک، QR و آمار':'آمار پروکسی'}</button>`:''}
  ${i.enabled?`<button class="s" onclick="checkInbound15(${i.id},this)">بررسی سلامت</button>`:''}
  <button class="s" onclick="showConf(${i.id})">کانفیگ سرور</button>
  <button class="s" onclick="act(()=>api('/inbounds/${i.id}/restart','POST'),'ری‌استارت شد')">ری‌استارت</button>
@@ -9361,19 +9874,72 @@ function useDest(d,h){const a=$('#f_x_reality_dest'),s=$('#f_x_server_names');if
 async function testDest(){try{const d=$('#f_x_reality_dest').value||'www.microsoft.com:443';toast('در حال تست…');const r=await api('/vless/check-dest?dest='+encodeURIComponent(d));toast(r.ok?`✔ ${r.tls} · ${r.alpn} · ${r.ms}ms — ${r.note}`:(r.error||`✘ ${r.tls||''} ${r.alpn||''} — ${r.note||''}`),!r.ok)}catch(e){toast(e.message,1)}}
 async function genObf(){try{const r=await api('/obf/generate?v='+$('#f_obf_ver').value);for(const [k] of OBF){const e=$('#f_o_'+k);if(e)e.value=r[k]||''}$('#f_obf_enabled').checked=true;toast('پارامترهای جدید ساخته شد')}catch(e){toast(e.message,1)}}
 const XFP=['chrome','firefox','safari','ios','android','edge','360','qq','random','randomized',''];
+async function mtRotate(btn,id,iid){
+ if(!confirm('لینک فعلی این پروکسی برای این کاربر باطل می‌شود. ادامه می‌دهید؟'))return;
+ btn.disabled=true;const m=btn.closest('.ov');
+ try{
+  if(await act(()=>api('/clients/'+id+'/telegram/'+iid+'/rotate','POST',{}),'کلید پروکسی تغییر کرد')){
+    m.remove();if(S?.clients.some(c=>c.id===id))subModal(id)
+  }
+ }finally{btn.disabled=false}
+}
+function mtButtons(info,qr=''){
+ return `<div class="acts"><a class="btn" href="${esc(info.uri)}" rel="noreferrer">باز کردن در تلگرام</a>
+ <button class="s" data-mt="${esc(info.link)}" onclick="copy(this.dataset.mt)">کپی لینک t.me</button>
+ <button class="s" data-mt="${esc(info.uri)}" onclick="copy(this.dataset.mt)">کپی tg://</button>
+ <button class="s" data-mt="${esc(info.secret)}" onclick="copy(this.dataset.mt)">کپی Secret</button></div>
+ ${qr?`<details><summary>نمایش QR پروکسی</summary><img class="qr" src="${esc(qr)}" alt="Telegram QR"></details>`:''}`
+}
+async function mtDetails(id){
+ const i=S.inbounds.find(x=>x.id===id);if(!i)return;
+ const m=modal(`<h2>تلگرام · ${esc(i.name)}</h2><div id="mtInfo">در حال دریافت…</div>
+ <div class="mfoot"><button class="s">بستن</button><button class="p">تازه‌سازی</button></div>`);
+ m.querySelector('.mfoot .s').onclick=()=>m.remove();
+ const refresh=async()=>{
+  const box=m.querySelector('#mtInfo');
+  try{
+   const r=await api('/inbounds/'+id+'/telegram');
+   box.innerHTML=(r.ready?`<p class="mut">آمار از آخرین راه‌اندازی پروکسی</p><div class="kv"><span>اتصال‌های فعلی TCP</span><b>${fa(r.connections)}</b><span>کلید فعال</span><b>${fa(r.users)}</b><span>آپلود کاربران</span><b>${fmtB(r.received)}</b><span>دانلود کاربران</span><b>${fmtB(r.sent)}</b></div>`:'<p class="mut">سرویس هنوز تأیید نشده است. از «بررسی سلامت» وضعیت آن را بررسی کنید.</p>')+
+    (r.link?`<h4>لینک عمومی</h4><p class="mut">هر کس لینک را دارد می‌تواند استفاده کند. برای لغو دسترسی، کلید را در ویرایش عوض کنید.</p><pre class="cf">${esc(r.link)}</pre>${mtButtons(r,r.qr)}`:'<p class="mut">برای اتصال، این اینباند را به کلاینت اضافه کنید و لینک اختصاصی او را از بخش اشتراک بردارید.</p>')
+  }catch(e){box.textContent=e.message}
+ };
+ m.querySelector('.mfoot .p').onclick=refresh;await refresh()
+}
+const mtForm=v=>Object.fromEntries(Object.entries(v||{}).map(([k,val])=>['m_'+k,val]));
+const acceptsClient=i=>i.proto!=='mtproto'||i.mt?.access!=='shared';
 const INB=[{s:'اصلی',tab:'پایه'},
- {k:'proto',l:'پروتکل',t:'select',opts:[['wg','WireGuard'],['l2tp','L2TP/IPsec — برای مودم، روتر و گوشی (بدون نیاز به اپ)'],['ovpn','OpenVPN — اپ OpenVPN، مودم و روتر (UDP/TCP)'],['vless','VLESS — Xray (Reality / TLS / WS / gRPC / xHTTP / mKCP)'],['ss','Shadowsocks — Xray (۲۰۲۲ و AEAD؛ TCP/UDP)'],['trojan','Trojan — Xray (TLS / Reality / WS / gRPC / xHTTP / mKCP)']],lock:1,h:'پروتکل بعد از ساخت اینباند قابل تغییر نیست. از L2TP فقط یک اینباند می‌شود ساخت.'},
+ {k:'proto',l:'پروتکل',t:'select',opts:[['wg','WireGuard'],['mtproto','Telegram Proxy — MTProto (عمومی یا اختصاصی)'],['l2tp','L2TP/IPsec — برای مودم، روتر و گوشی (بدون نیاز به اپ)'],['ovpn','OpenVPN — اپ OpenVPN، مودم و روتر (UDP/TCP)'],['vless','VLESS — Xray (Reality / TLS / WS / gRPC / xHTTP / mKCP)'],['ss','Shadowsocks — Xray (۲۰۲۲ و AEAD؛ TCP/UDP)'],['trojan','Trojan — Xray (TLS / Reality / WS / gRPC / xHTTP / mKCP)']],lock:1,h:'پروتکل بعد از ساخت اینباند قابل تغییر نیست. از L2TP فقط یک اینباند می‌شود ساخت.'},
  {k:'node_id',l:'نود (سروری که این اینباند روی آن ساخته می‌شود)',t:'select',p:'vless ss trojan',lock:1,opts:()=>[['0','این سرور (پنل اصلی)'],...(S.nodes||[]).map(n=>[String(n.id),esc(n.name)+' — '+esc(n.address)])],h:'بعد از ساخت قابل تغییر نیست. روی نود، گواهی «پنل» عیناً به نود کپی می‌شود و مسیر «فایل گواهی» باید روی خود نود باشد. لینک کلاینت‌ها به آدرس همان نود می‌رود.'},
  {k:'name',l:'نام اینباند',h:'مثل wg0 یا l2tp — حداکثر ۱۵ حرف انگلیسی'},{k:'remark',l:'توضیح',rtl:1},
- {k:'port',l:'پورت',t:'number',p:'wg ovpn vless ss trojan',h:'وایرگارد UDP است؛ OpenVPN پیش‌فرض 1194 (برای عبور از فیلتر می‌توانید TCP/443 بگذارید)'},{k:'address4',l:'آدرس سرور IPv4 / ساب‌نت',ph:'10.8.0.1/24',p:'wg l2tp ovpn',h:'در L2TP: آی‌پی گیت‌وی داخل VPN؛ بقیه‌ی رنج به کلاینت‌ها داده می‌شود'},
+ {k:'port',l:'پورت',t:'number',p:'wg ovpn vless ss trojan mtproto',h:'وایرگارد UDP است؛ OpenVPN پیش‌فرض 1194 (برای عبور از فیلتر می‌توانید TCP/443 بگذارید)'},{k:'address4',l:'آدرس سرور IPv4 / ساب‌نت',ph:'10.8.0.1/24',p:'wg l2tp ovpn',h:'در L2TP: آی‌پی گیت‌وی داخل VPN؛ بقیه‌ی رنج به کلاینت‌ها داده می‌شود'},
+ {t:'html',p:'mtproto',html:'<div class="card"><b>Telegram · MTProto</b><p class="mut">حالت پیش‌فرض اختصاصی است. برای ساخت لینک عمومی، تب «تلگرام» را باز کنید. در تب «اتصال» آدرس عمومی و پورت لینک را تنظیم کنید. نصب هسته در اولین اجرا انجام می‌شود.</p></div>'},
  {k:'psk',l:'کلید IPsec (Pre-shared key)',p:'l2tp',h:'همه‌ی کلاینت‌ها همین کلید را در مودم/روتر وارد می‌کنند. پورت‌های UDP ‏500 و 4500 را در فایروال باز کنید.'},
  {k:'address6',l:'آدرس سرور IPv6 (اختیاری)',ph:'fd42:42:0::1/64',h:'خالی = بدون IPv6',p:'wg'},
  {k:'private_key',l:'کلید خصوصی سرور',h:'خالی = ساخت خودکار (در ویرایش: خالی = بدون تغییر)',p:'wg'},
  {k:'regen_keys',l:'ساخت دوباره کلید سرور / CA (کلاینت‌ها باید کانفیگ جدید بگیرند)',t:'check',edit:1,p:'wg ovpn vless ss trojan'},
  {k:'x_exit',l:'خروجی ترافیک (لوکیشن)',t:'select',p:'vless ss trojan',w:'node_id=0',opts:()=>[['','مستقیم از همین سرور (پیش‌فرض)'],...torC().map(([c,n,f])=>['tor:'+c,`${f} Tor — خروج از ${n}`])],h:'Tor: ترافیک کاربران از شبکهٔ Tor و با آی‌پی خروجی همان کشور می‌رود (روی همین سرور، بدون سرور دیگر). فقط TCP کار می‌کند (UDP/QUIC بلاک می‌شود) و سرعت کمتر/پینگ بیشتر است. برای دیدن پینگ کشورها به تب «Tor» بروید.'},
+ {s:'پروکسی تلگرام',tab:'تلگرام',p:'mtproto'},
+ {k:'m_access',l:'نوع دسترسی',t:'select',lock:1,opts:[['personal','اختصاصی · یک کلید برای هر کلاینت'],['shared','عمومی · یک لینک مشترک']],h:'پس از ساخت ثابت است. برای فروش اشتراک، حالت اختصاصی را انتخاب کنید.'},
+ {t:'html',w:'m_access=personal',html:'<p class="mut">از بخش کلاینت‌ها کاربر اضافه کنید. لینک و QR در اشتراک او ظاهر می‌شود. تغییر کلیدها اتصال‌های این پروکسی را لحظه‌ای قطع می‌کند.</p>'},
+ {k:'m_secret',l:'Secret پایهٔ عمومی (اختیاری)',t:'password',ph:'32 hex',w:'m_access=shared',h:'بدون پیشوند dd یا ee. خالی در ساخت یعنی کلید تصادفی و در ویرایش یعنی حفظ کلید فعلی. برای همهٔ افراد یک لینک صادر می‌شود و حجم و انقضای فردی ندارد.'},
+ {k:'m_rotate',l:'کلید عمومی جدید بساز و لینک قبلی را باطل کن',t:'check',edit:1,w:'m_access=shared'},
+ {k:'m_mode',l:'حالت اتصال',t:'select',opts:[['secure','Secure · dd'],['tls','Fake TLS · ee'],['classic','Classic · 32 hex']],h:'بعد از تغییر حالت یا دامنه، لینک تازه را به کاربران بدهید.'},
+ {k:'m_domain',l:'دامنهٔ Fake TLS',w:'m_mode=tls',ph:'www.example.org',h:'فقط نام دامنه، بدون https یا پورت. این گزینه با آدرس عمومی سرور و گواهی پنل متفاوت است.'},
+ {k:'m_ad_tag',l:'تگ اسپانسر (اختیاری)',ph:'32 hex',h:'تگ دریافتی از @MTProxyBot. وارد کردن آن مسیر واسط تلگرام را فعال می‌کند. نمایش اسپانسر به تلگرام بستگی دارد.'},
+ {k:'m_max_tcp',l:'حداکثر اتصال TCP برای هر کلید',t:'number',h:'۰ یعنی بدون محدودیت. هر دستگاه می‌تواند چند اتصال بسازد. این عدد تعداد دستگاه نیست.'},
+ {s:'شبکهٔ پروکسی',tab:'شبکه',p:'mtproto'},
+ {k:'m_listen',l:'آدرس محلی گوش‌دادن',ph:'0.0.0.0',h:'0.0.0.0 برای همهٔ IPv4ها، :: برای IPv6 یا آدرس یکی از رابط‌های این سرور.'},
+ {k:'m_dual',l:'هم‌زمان روی IPv4 و IPv6 گوش بده',t:'check',h:'نیازمند IPv6 فعال و آدرس 0.0.0.0'},
+ {k:'m_prefer_ipv6',l:'ترجیح IPv6 برای ارتباط خروجی تلگرام',t:'check'},
+ {k:'m_proxy_protocol',l:'دریافت PROXY Protocol از پراکسی محلی',t:'check',h:'فقط برای 127.0.0.1 یا ::1 با واسط محلی تنظیم‌شده. در این حالت اتصال مستقیم کار نمی‌کند.'},
+ {k:'m_handshake',l:'مهلت شروع ارتباط کلاینت (۳ تا ۶۰ ثانیه)',t:'number'},
+ {k:'m_connect',l:'مهلت اتصال به تلگرام (۲ تا ۶۰ ثانیه)',t:'number'},
+ {k:'m_read',l:'مهلت خواندن از تلگرام (۱۰ تا ۳۶۰۰ ثانیه)',t:'number'},
+ {k:'m_keepalive',l:'Keepalive کلاینت (۱۵ تا ۷۲۰۰ ثانیه)',t:'number'},
+ {k:'m_ack',l:'مهلت تأیید داده (۱۰ تا ۳۶۰۰ ثانیه)',t:'number'},
  {s:'اتصال کلاینت‌ها',tab:'اتصال'},
  {k:'endpoint',l:'آدرس عمومی سرور (Endpoint)',h:'IP یا دامنه. خالی = همان آدرسی که پنل با آن باز شده'},
- {k:'endpoint_port',l:'پورت Endpoint',t:'number',h:'۰ = همان پورت listen (برای پورت‌فوروارد/NAT/CDN). در VLESS/Shadowsocks: پورتی که داخل لینک کلاینت می‌آید',p:'wg ovpn vless ss trojan'},
+ {k:'endpoint_port',l:'پورت Endpoint',t:'number',h:'۰ = همان پورت listen (برای پورت‌فوروارد/NAT/CDN). در VLESS/Shadowsocks: پورتی که داخل لینک کلاینت می‌آید',p:'wg ovpn vless ss trojan mtproto'},
  {k:'dns',l:'DNS کلاینت',ph:'1.1.1.1, 1.0.0.1',p:'wg l2tp ovpn'},{k:'client_mtu',l:'MTU کلاینت',t:'number',h:'۰ = همان MTU سرور',p:'wg'},
  {k:'client_allowed_ips',l:'AllowedIPs کلاینت',h:'0.0.0.0/0, ::/0 = تمام ترافیک از تونل',p:'wg'},
  {k:'client_keepalive',l:'PersistentKeepalive (ثانیه)',t:'number',h:'۰ = خاموش، ۲۵ = پیشنهادی پشت NAT',p:'wg'},
@@ -9461,7 +10027,7 @@ const INB=[{s:'اصلی',tab:'پایه'},
 
  {k:'mtu',l:'MTU اینترفیس سرور',t:'number',p:'wg l2tp ovpn',h:'۰ = پیش‌فرض (وایرگارد 1420، L2TP ‏1400، OpenVPN خودکار)'},
  {k:'table_',l:'Table',ph:'off | auto | عدد',h:'خالی = پیش‌فرض wg-quick',p:'wg'},{k:'fwmark',l:'FwMark',ph:'0xca6c | off',p:'wg'},
- {k:'auto_rules',l:'قوانین فایروال خودکار (در VLESS: باز کردن پورت در iptables؛ در بقیه NAT + فوروارد)',t:'check'},
+ {k:'auto_rules',l:'قوانین فایروال خودکار (در Xray و MTProto پورت باز می‌شود. برای بقیه NAT و فوروارد فعال می‌شود)',t:'check'},
  {k:'nat_iface',l:'اینترفیس خروجی اینترنت',ph:'خودکار',p:'wg l2tp ovpn'},
  {k:'pre_up',l:'PreUp (هر خط یک دستور)',t:'textarea',p:'wg'},{k:'post_up',l:'PostUp',t:'textarea',p:'wg'},
  {k:'pre_down',l:'PreDown',t:'textarea',p:'wg'},{k:'post_down',l:'PostDown',t:'textarea',p:'wg'},
@@ -9487,7 +10053,13 @@ function fieldInner(f,v,edit){
  if(f.t==='select')return `<div class="fg"><label>${f.l}</label><select id="${id}" ${f.lock&&edit?'disabled':''}>${(typeof f.opts==='function'?f.opts():f.opts).map(([a,b])=>`<option value="${a}" ${String(val)===a?'selected':''}>${b}</option>`).join('')}</select>${h}</div>`;
  if(f.t==='textarea')return `<div class="fg"><label>${f.l}</label><textarea id="${id}" spellcheck="false">${esc(val)}</textarea>${h}</div>`;
  return `<div class="fg"><label>${f.l}</label><input id="${id}" type="${f.t==='number'?'number':f.t||'text'}" value="${esc(val)}" placeholder="${esc(f.ph||'')}" ${f.rtl?'style="direction:rtl;text-align:right"':''}>${h}</div>`}
-function collect(fields,edit){const o={};for(const f of fields){if(f.s||f.t==='btn'||f.t==='html'||(f.edit&&!edit))continue;const e=$('#f_'+f.k);const v=f.t==='fallbacks'?collectFallbacks(e):f.t==='check'?e.checked:e.value;if(f.k.startsWith('o_')){(o.obf=o.obf||{})[f.k.slice(2)]=v}else if(f.k.startsWith('v_')){(o.ovpn=o.ovpn||{})[f.k.slice(2)]=v}else if(f.k.startsWith('x_')){(o.xcfg=o.xcfg||{})[f.k.slice(2)]=v}else o[f.k]=v}return o}
+function collect(fields,edit){const o={};for(const f of fields){if(f.s||f.t==='btn'||f.t==='html'||(f.edit&&!edit))continue;const e=$('#f_'+f.k);const v=f.t==='fallbacks'?collectFallbacks(e):f.t==='check'?e.checked:e.value;if(f.k.startsWith('m_')){(o.mt=o.mt||{})[f.k.slice(2)]=v}else if(f.k.startsWith('o_')){(o.obf=o.obf||{})[f.k.slice(2)]=v}else if(f.k.startsWith('v_')){(o.ovpn=o.ovpn||{})[f.k.slice(2)]=v}else if(f.k.startsWith('x_')){(o.xcfg=o.xcfg||{})[f.k.slice(2)]=v }else o[f.k]=v}
+ if(o.proto==='mtproto'){
+  o.node_id=0;
+  if(o.mt.access==='shared')o.exclude_sub=false;
+  if(o.mt.access!=='shared'){delete o.mt.secret;delete o.mt.rotate}
+ }else delete o.mt;
+ return o}
 function modal(html){const m=document.createElement('div');m.className='ov';m.innerHTML=`<div class="md">${html}</div>`;m.addEventListener('mousedown',e=>{if(e.target===m)m.remove()});document.body.appendChild(m);return m}
 function tabbedHTML(fields,vals,edit){
  if(!fields.some(f=>f.s))return fields.map(f=>fieldHTML(f,vals,edit)).join('');
@@ -9502,10 +10074,10 @@ function formModal(title,fields,vals,edit,onSave){
  const fixTab=()=>{const on=m.querySelector('.tb.on');if(on&&on.style.display==='none'){const f=[...m.querySelectorAll('.tb')].find(b=>b.style.display!=='none');if(f)showTab(m,f.dataset.t)}};
  const ps=m.querySelector('#f_proto');
  if(ps){const g=k=>m.querySelector('#f_'+k);const w={port:g('port')&&g('port').value,mtu:g('mtu')&&g('mtu').value};
-   const DM={wg:{name:g('name')&&g('name').value,port:w.port,mtu:w.mtu},l2tp:{name:'l2tp',mtu:'1400'},ovpn:{name:'ovpn',port:'1194',mtu:'0'},vless:{name:'vless',port:'443',x_security:'reality',x_flow:'xtls-rprx-vision'},ss:{name:'ss',port:'8388'},trojan:{name:'trojan',port:'443',x_security:'tls',x_flow:''}};let lastP=vals.clone?ps.value:null;
+   const DM={mtproto:{name:'telegram',port:'443'},wg:{name:g('name')&&g('name').value,port:w.port,mtu:w.mtu},l2tp:{name:'l2tp',mtu:'1400'},ovpn:{name:'ovpn',port:'1194',mtu:'0'},vless:{name:'vless',port:'443',x_security:'reality',x_flow:'xtls-rprx-vision'},ss:{name:'ss',port:'8388'},trojan:{name:'trojan',port:'443',x_security:'tls',x_flow:''}};let lastP=vals.clone?ps.value:null;
    const val=k=>{const e=g(k);return e?(e.type==='checkbox'?(e.checked?'1':'0'):e.value):''};
    const okW=w=>!w||w.split(',').every(c=>{const [k,vs]=c.split('=');return vs.split('|').includes(val(k))});
-   const ap=()=>{if(!edit&&ps.value!==lastP){lastP=ps.value;const d=DM[ps.value]||{};for(const k of ['name','port','mtu','x_security','x_flow']){const e=g(k);if(e&&d[k]!=null&&(k!=='name'||/^(wg\\d*|l2tp|ovpn|vless|ss|trojan)$/.test(e.value)))e.value=d[k]}}
+   const ap=()=>{if(!edit&&ps.value!==lastP){lastP=ps.value;const d=DM[ps.value]||{};for(const k of ['name','port','mtu','x_security','x_flow']){const e=g(k);if(e&&d[k]!=null&&(k!=='name'||/^(wg\d*|l2tp|ovpn|vless|ss|trojan|telegram)$/.test(e.value)))e.value=d[k]}}
      m.querySelectorAll('[data-p],[data-w]').forEach(e=>e.style.display=((!e.dataset.p||e.dataset.p.split(' ').includes(ps.value))&&okW(e.dataset.w))?'':'none')};
    const ap2=()=>{ap();fixTab()};ps.onchange=ap2;m.addEventListener('change',ap2);ap2()}
  m.querySelector('#ms').onclick=async e=>{const btn=e.currentTarget;btn.disabled=true;try{if(await onSave(collect(fields,edit)))m.remove()}finally{btn.disabled=false}}}
@@ -9519,10 +10091,11 @@ function cloneInb(id){
    if(!['extra_server','extra_client','extra_stream','reality_priv','reality_pub','short_ids','request_headers'].includes(k))data[prefix+k]=v
   }
  }
+ if(i.mt)Object.assign(data,mtForm(i.mt),{m_ad_tag:'',m_secret:'',m_rotate:false});
  newInb(data)
 }
-function newInb(pre={}){const d=S.defaults;formModal(pre.clone?'ساخت مشابه':'اینباند جدید',INB,{...d,obf_ver:'3',proto:'wg',...Object.fromEntries(Object.entries(d.ovpn||{}).map(([k,v])=>['v_'+k,v])),...Object.fromEntries(Object.entries(d.xcfg||{}).map(([k,v])=>['x_'+k,v])),...pre},false,o=>act(()=>api('/inbounds','POST',o),'اینباند ساخته شد'))}
-function editInb(id){const i=S.inbounds.find(x=>x.id==id);formModal('ویرایش اینباند '+esc(i.name),INB,{...i,private_key:'',obf_ver:'3',...Object.fromEntries(Object.entries(i.obf||{}).map(([k,v])=>['o_'+k,v])),...Object.fromEntries(Object.entries(i.ovpn||{}).map(([k,v])=>['v_'+k,v])),...Object.fromEntries(Object.entries(i.xcfg||{}).map(([k,v])=>['x_'+k,v])),x_reality_priv:''},true,o=>act(()=>api('/inbounds/'+id,'PUT',o),'ذخیره شد'))}
+function newInb(pre={}){const d=S.defaults;formModal(pre.clone?'ساخت مشابه':'اینباند جدید',INB,{...d,...mtForm(d.mt),obf_ver:'3',proto:'wg',...Object.fromEntries(Object.entries(d.ovpn||{}).map(([k,v])=>['v_'+k,v])),...Object.fromEntries(Object.entries(d.xcfg||{}).map(([k,v])=>['x_'+k,v])),...pre},false,o=>act(()=>api('/inbounds','POST',o),'اینباند ساخته شد'))}
+function editInb(id){const i=S.inbounds.find(x=>x.id==id);formModal('ویرایش اینباند '+esc(i.name),INB,{...i,...mtForm(i.mt),private_key:'',obf_ver:'3',...Object.fromEntries(Object.entries(i.obf||{}).map(([k,v])=>['o_'+k,v])),...Object.fromEntries(Object.entries(i.ovpn||{}).map(([k,v])=>['v_'+k,v])),...Object.fromEntries(Object.entries(i.xcfg||{}).map(([k,v])=>['x_'+k,v])),x_reality_priv:''},true,o=>act(()=>api('/inbounds/'+id,'PUT',o),'ذخیره شد'))}
 function delInb(id,n){if(confirm(`اینباند ${n} و اتصال همه کلاینت‌هایش حذف شود؟`))act(()=>api('/inbounds/'+id,'DELETE'),'حذف شد')}
 async function showConf(id){try{const r=await api('/inbounds/'+id+'/conf');const m=modal(`<h2>کانفیگ سرور</h2><pre class="cf">${esc(r.conf)}</pre><div class="mfoot"><button class="s" id="x">بستن</button></div>`);m.querySelector('#x').onclick=()=>m.remove()}catch(e){toast(e.message,1)}}
 /* ---------- کلاینت‌ها ---------- */
@@ -9602,7 +10175,7 @@ function bulkDialog(ids){
  ${isA()?'':'<option value="attach">اتصال به اینباندها</option><option value="detach">جداسازی از اینباندها</option>'}</select></div>
  <div class="fg" id="qty13"><label>مقدار برای هر کاربر</label><input type="number" min="0.001" step="any" value="30" dir="ltr"></div>
  <div id="targets14" hidden><div class="fg"><label>اینباندها</label>
- ${isA()?'':S.inbounds.map(i=>`<label class="chk"><input type="checkbox" value="${i.id}" data-on="${+!!i.enabled}">${esc(i.name)} · ${esc(i.awg?'AWG':i.proto.toUpperCase())}${i.enabled?'':' (غیرفعال)'}</label>`).join('')||'اینباندی ثبت نشده'}</div></div>
+ ${isA()?'':S.inbounds.filter(acceptsClient).map(i=>`<label class="chk"><input type="checkbox" value="${i.id}" data-on="${+!!i.enabled}">${esc(i.name)} · ${esc(i.awg?'AWG':i.proto.toUpperCase())}${i.enabled?'':' (غیرفعال)'}</label>`).join('')||'اینباندی ثبت نشده'}</div></div>
  <p class="mut" id="hint13"></p>
  <div class="mfoot"><button class="s">انصراف</button><button class="p">بررسی و تأیید</button></div>`);
  const sel=m.querySelector('select'),inp=m.querySelector('input'),submit=m.querySelector('.p');
@@ -9665,10 +10238,10 @@ function backupBox(b){
 
 const CLI=[{k:'name',l:'نام کلاینت',rtl:1},{k:'count',l:'تعداد (ساخت گروهی؛ نام‌ها شماره‌دار می‌شوند)',t:'number',create:1},
  {k:'note',l:'یادداشت',rtl:1},{k:'limit_gb',l:'محدودیت حجم (گیگابایت)',t:'number',h:'۰ = نامحدود'},
- {k:'max_users',l:'تعداد کاربر همزمان',t:'number',h:'۰ = نامحدود. مثلاً ۱ یعنی فقط یک نفر (یک آی‌پی) هم‌زمان می‌تواند وصل باشد و نفر دوم بلاک می‌شود. روی VLESS (سرور و نودها)، وایرگارد/AmneziaWG و L2TP اعمال می‌شود؛ OpenVPN خودش برای هر حساب فقط یک نشست نگه می‌دارد.'},
+ {k:'max_users',l:'تعداد کاربر همزمان',t:'number',h:'۰ = نامحدود. مثلاً ۱ یعنی فقط یک نفر (یک آی‌پی) هم‌زمان می‌تواند وصل باشد و نفر دوم بلاک می‌شود. روی VLESS (سرور و نودها)، وایرگارد/AmneziaWG و L2TP اعمال می‌شود؛ OpenVPN خودش برای هر حساب فقط یک نشست نگه می‌دارد. در MTProto فقط سقف اتصال TCP داخل اینباند اعمال می‌شود.'},
  {k:'reset_period',l:'ریست خودکار ترافیک',t:'select',opts:[['','هرگز'],['daily','روزانه'],['weekly','هفتگی'],['monthly','ماهانه (هر ۳۰ روز)']]}];
 function linkBlock(ib,L){const v=L||{};const f=(k,l,ph)=>`<div class="fg"><label>${l}</label><input class="l_${k}" value="${esc(v[k]??'')}" placeholder="${ph||''}"></div>`;
- return `<div class="lk" data-ib="${ib.id}"><label class="chk"><input type="checkbox" class="lkc" ${L?'checked':''}> <b>${esc(ib.name)}</b> <span class="mut">${esc(ib.remark)}${(ib.proto==='vless'||ib.proto==='ss'||ib.proto==='trojan')?'':' · '+esc(ib.address4)}</span>${ib.proto==='l2tp'?' <span class="tag">L2TP</span>':''}${ib.proto==='ovpn'?' <span class="tag">OpenVPN</span>':''}${ib.proto==='vless'?' <span class="tag">VLESS</span>':''}${ib.proto==='ss'?' <span class="tag">Shadowsocks</span>':''}${ib.proto==='trojan'?' <span class="tag">Trojan</span>':''}${ib.node_id?` <span class="tag">${esc(nodName(ib.node_id))}</span>`:''}</label>
+ return `<div class="lk" data-ib="${ib.id}"><label class="chk"><input type="checkbox" class="lkc" ${L?'checked':''}> <b>${esc(ib.name)}</b> <span class="mut">${esc(ib.remark)}${(ib.proto==='mtproto'||ib.proto==='vless'||ib.proto==='ss'||ib.proto==='trojan')?'':' · '+esc(ib.address4)}</span>${ib.proto==='mtproto'?' <span class="tag">Telegram · MTProto</span>':''}${ib.proto==='l2tp'?' <span class="tag">L2TP</span>':''}${ib.proto==='ovpn'?' <span class="tag">OpenVPN</span>':''}${ib.proto==='vless'?' <span class="tag">VLESS</span>':''}${ib.proto==='ss'?' <span class="tag">Shadowsocks</span>':''}${ib.proto==='trojan'?' <span class="tag">Trojan</span>':''}${ib.node_id?` <span class="tag">${esc(nodName(ib.node_id))}</span>`:''}</label>
  <details ${isA()||ib.proto!=='wg'?'hidden':''}><summary>تنظیمات ویژه این کلاینت در این اینباند</summary><div class="g2">${f('ip4','IPv4 ثابت','خودکار')}${f('allowed_ips','AllowedIPs کلاینت','پیش‌فرض اینباند')}
  ${f('keepalive','Keepalive','پیش‌فرض اینباند (۰=خاموش)')}${f('dns','DNS','پیش‌فرض اینباند')}${f('mtu','MTU','پیش‌فرض اینباند')}${f('extra_allowed','AllowedIPs اضافه سمت سرور','مثلا 192.168.50.0/24')}</div></details></div>`}
 function localDate(ms){
@@ -9684,7 +10257,7 @@ function cliModal(title,c){const vals=c?{...c,limit_gb:c.limit_bytes?+(c.limit_b
  const m=modal(`<h2>${title}</h2>${fields.map(f=>fieldHTML(f,vals,!!c)).join('')}
  <div class="fg"><label>تاریخ انقضا</label><input type="date" id="f_exp" value="${c&&c.expiry?localDate(c.expiry*1000):''}">
  <div style="margin-top:4px"><button class="s" type="button" data-d="30">+۳۰ روز</button> <button class="s" type="button" data-d="90">+۹۰ روز</button> <button class="s" type="button" data-d="0">نامحدود</button></div></div>
- <h4>اینباندها</h4>${S.inbounds.length?S.inbounds.map(ib=>{const L=c&&c.links.find(l=>l.inbound_id==ib.id);return linkBlock(ib,L?{...L,keepalive:L.keepalive<0?'':L.keepalive,mtu:L.mtu||''}:(!c&&ib.enabled?{}:null))}).join(''):'<div class="mut">اول یک اینباند بسازید.</div>'}
+ <h4>اینباندها</h4>${S.inbounds.some(acceptsClient)?S.inbounds.filter(acceptsClient).map(ib=>{const L=c&&c.links.find(l=>l.inbound_id==ib.id);return linkBlock(ib,L?{...L,keepalive:L.keepalive<0?'':L.keepalive,mtu:L.mtu||''}:(!c&&ib.enabled?{}:null))}).join(''):'<div class="mut">اول یک اینباند بسازید.</div>'}
  <div class="mfoot"><button class="s" id="mc">انصراف</button><button class="p" id="ms">${ic('save')}ذخیره</button></div>`);
  m.querySelectorAll('[data-d]').forEach(b=>b.onclick=()=>{const d=+b.dataset.d;const e=m.querySelector('#f_exp');if(!d){e.value='';return}const base=c&&c.expiry*1000>Date.now()?c.expiry*1000:Date.now();e.value=localDate(base+d*864e5)});
  m.querySelector('#mc').onclick=()=>m.remove();
@@ -9704,9 +10277,11 @@ function subModal(id){const c=S.clients.find(x=>x.id==id);const u=c.sub_url;
  <small>برای هسته‌های جدید از Flat استفاده کنید. اعتبارسنجی گواهی در این خروجی فعال است.</small></div>`:''}
  ${S.server.qr?`<img class="qr" src="/sub/${c.token}/link.svg" alt="QR">`:'<div class="mut">برای QR دستور pip install qrcode را اجرا کنید.</div>'}
  <div class="acts"><button class="s" id="b1">کپی لینک</button><button class="s" onclick="window.open('${esc(u)}?format=html')">صفحه اشتراک</button>
- <button class="s" onclick="window.open('${esc(u)}?format=conf')">همه کانفیگ‌ها (.conf)</button><button class="s" onclick="window.open('${esc(u)}?format=raw')">لینک‌های wireguard://</button></div>
+ <button class="s" onclick="window.open('${esc(u)}?format=conf')">همه کانفیگ‌ها (.conf)</button><button class="s" onclick="window.open('${esc(u)}?format=raw')">لینک‌های خام</button></div>
  <h4>دانلود تک‌تک</h4><div class="acts">${c.links.filter(l=>l.proto==='wg'||l.proto==='ovpn').map(l=>`<a class="btn" href="/sub/${c.token}/${l.inbound_id}.${l.proto==='ovpn'?'ovpn':'conf'}">${esc(l.ib_name)}.${l.proto==='ovpn'?'ovpn':'conf'}</a>`).join('')||'<span class="mut">—</span>'}</div>
  ${c.links.filter(l=>l.proto==='vless'||l.proto==='ss'||l.proto==='trojan').map(l=>`<h4>${esc(l.ib_name)} — ${l.proto==='ss'?'Shadowsocks':l.proto==='trojan'?'Trojan':'VLESS'}</h4><div class="acts"><button class="btn" onclick="copy(this.dataset.v)" data-v="${esc(l.vlink||'')}">کپی لینک ${l.proto==='ss'?'ss://':l.proto==='trojan'?'trojan://':'vless://'}</button></div>`).join('')}
+ ${c.links.filter(l=>l.proto==='mtproto'&&l.mt).map(l=>`<h4>${esc(l.ib_name)} · Telegram</h4>${mtButtons(l.mt,S.server.qr&&!S.inbounds.find(i=>i.id===l.inbound_id)?.exclude_sub?'/sub/'+c.token+'/'+l.inbound_id+'.svg':'')}
+ <button class="s d" style="margin-top:8px" onclick="mtRotate(this,${id},${l.inbound_id})">تغییر کلید همین پروکسی</button>`).join('')}
  ${c.links.filter(l=>l.proto==='l2tp').map(l=>{const ib=S.inbounds.find(x=>x.id==l.inbound_id)||{};const cv=(k,v)=>`<span style="cursor:pointer" onclick="copy('${esc(v)}')">${k}: <b>${esc(v)}</b></span>`;
   return `<h4>${esc(l.ib_name)} — L2TP/IPsec</h4><div class="meta">${cv('Server',ib.endpoint||location.hostname)}${cv('Username',l.l2tp_user)}${cv('Password',l.l2tp_pass)}${cv('IPsec PSK',ib.psk||'')}</div>`}).join('')}
  <h4>امنیت</h4><div class="acts"><button class="s d" id="b2">ساخت لینک ساب جدید</button><button class="s d" id="b3">ساخت دوباره کلیدهای کلاینت</button></div>

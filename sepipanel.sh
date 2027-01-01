@@ -304,6 +304,13 @@ do_uninstall() {
   [ "$(ask 'Remove the panel service and the sepipanel command? (y/N): ')" = "y" ] || return
   systemctl disable --now sepipanel-watch 2>/dev/null; rm -f /etc/systemd/system/sepipanel-watch.service
   systemctl disable --now $SVC 2>/dev/null; rm -f /etc/systemd/system/sepipanel.service; systemctl daemon-reload
+  # These proxies depend on the panel for quota and expiration enforcement.
+  for cfg in /opt/sepipanel-mt/config/*.py; do
+    [ -f "$cfg" ] || continue
+    iid=${cfg##*/}; iid=${iid%.py}
+    [[ "$iid" =~ ^[0-9]+$ ]] || continue
+    systemctl disable --now "sepipanel-mt@$iid.service" || echo "Check sepipanel-mt@$iid.service"
+  done
   ok "Service removed. Data kept in $DIR (delete with: rm -rf $DIR). VPN configs (WireGuard/OpenVPN/Xray/L2TP) are untouched."
   rm -f /usr/local/bin/sepipanel; exit 0
 }
